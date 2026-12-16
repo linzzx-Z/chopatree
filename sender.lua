@@ -1,5 +1,5 @@
 -- ═══════════════════════════════════════════════════
--- AUTO TRADE SENDER (STAY & AUTO ACCEPT + ONLY ACCEPT)
+-- AUTO TRADE SENDER (STAY + AUTO ACCEPT + ONLY ACCEPT)
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -33,10 +33,14 @@ local function hasStat(name)
 	return false
 end
 
-local function getAmount(attrName)
+local function getRawAmount(attrName)
 	local raw = LocalPlayer:GetAttribute(attrName)
 	local num = tonumber(raw) or 0
-	if num < 0 then num = 0 end
+	return math.max(0, num)
+end
+
+local function getAmount(attrName)
+	local num = getRawAmount(attrName)
 	if MAX_AMOUNT and MAX_AMOUNT > 0 then
 		return math.min(num, MAX_AMOUNT)
 	end
@@ -74,14 +78,16 @@ local function isOnlyAcceptAllowed(ref)
 	return false
 end
 
+local finishCalled = false
 local function finishAccount(reason)
-	if not FINISH_ON_DONE then
+	if not FINISH_ON_DONE or finishCalled then
 		return
 	end
-	local wService = rawget(getgenv(), "WService") or rawget(_G, "WService")
-	if wService and type(wService.finish) == "function" then
+	finishCalled = true
+	local ws = rawget(getgenv(), "WService") or rawget(getgenv(), "wservice") or rawget(_G, "WService") or rawget(_G, "wservice")
+	if ws and type(ws.finish) == "function" then
 		pcall(function()
-			wService.finish(reason or "auto trade done")
+			ws.finish(tostring(reason or "auto trade done"))
 		end)
 	end
 end
@@ -211,6 +217,9 @@ end
 
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
+local inTrade = false
+local hadActiveTrade = false
+local tradeJustClosed = false
 local offeredInSession = false
 local sentReadyInSession = false
 local done = false
@@ -274,11 +283,18 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 			end)
 			return
 		end
+		inTrade = true
+		hadActiveTrade = true
+		tradeJustClosed = false
 		pushOfferAndReady()
 		return
 	elseif action == "closed" then
+		inTrade = false
 		offeredInSession = false
 		sentReadyInSession = false
+		if hadActiveTrade then
+			tradeJustClosed = true
+		end
 		return
 	end
 
@@ -311,7 +327,7 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 	end)
 end)
 
-print("[Sender] Aktif (Diam + OnlyAccept)")
+print("[Sender] Aktif (Diam + OnlyAccept + Safe Finish)")
 
 while not done do
 	if not ensureTargetServer() then
@@ -319,13 +335,21 @@ while not done do
 		continue
 	end
 
-	local ptsVal = hasStat("TimePoints") and getAmount("TimePoints") or 0
-	local chocVal = hasStat("Chocholate") and getAmount("Chocholate") or 0
+	if tradeJustClosed and not inTrade then
+		tradeJustClosed = false
+		task.wait(1.2) -- beri waktu attribute ter-update setelah trade tertutup
 
-	if ptsVal <= 0 and chocVal <= 0 and not offeredInSession then
-		done = true
-		finishAccount("TimePoints and Chocholate traded")
-		break
+		local remPts = hasStat("TimePoints") and getRawAmount("TimePoints") or 0
+		local remChoc = hasStat("Chocholate") and getRawAmount("Chocholate") or 0
+
+		if remPts <= 0 and remChoc <= 0 then
+			done = true
+			finishAccount("sent TimePoints and Chocholate")
+			break
+		else
+			-- Masih ada sisa item: reset flag agar siap trade lagi dengan Receiver
+			hadActiveTrade = false
+		end
 	end
 
 	task.wait(0.25)
