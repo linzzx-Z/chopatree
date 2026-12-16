@@ -1,5 +1,5 @@
 -- ═══════════════════════════════════════════════════
--- AUTO TRADE RECEIVER (WALK TO PLAYERS & SEND TRADE)
+-- AUTO TRADE RECEIVER (START/STOP GUI + WALK & TRADE)
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -24,6 +24,15 @@ end
 local requestFunc = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
 local copyFunc = setclipboard or toclipboard or set_clipboard or (Clipboard and Clipboard.set)
 
+local autoTradeRunning = false
+local inTrade = false
+local activePartner = nil
+local activePartnerName = nil
+local lastPoints = 0
+local lastChocolate = 0
+local sentReady = false
+local triedCooldown = {}
+
 local function logJobId(prefix)
 	local jid = tostring(game.JobId)
 	if jid == "" then
@@ -36,7 +45,7 @@ local function logJobId(prefix)
 	))
 end
 
-local function createJobIdGui()
+local function createReceiverGui()
 	local parentGui = nil
 	pcall(function()
 		parentGui = CoreGui
@@ -57,8 +66,8 @@ local function createJobIdGui()
 
 	local frame = Instance.new("Frame")
 	frame.Name = "MainFrame"
-	frame.Size = UDim2.new(0, 270, 0, 68)
-	frame.Position = UDim2.new(0, 12, 0.5, -34)
+	frame.Size = UDim2.new(0, 276, 0, 104)
+	frame.Position = UDim2.new(0, 12, 0.5, -52)
 	frame.BackgroundColor3 = Color3.fromRGB(22, 24, 28)
 	frame.BorderSizePixel = 0
 	frame.Active = true
@@ -75,7 +84,7 @@ local function createJobIdGui()
 	stroke.Parent = frame
 
 	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, -16, 0, 20)
+	title.Size = UDim2.new(1, -16, 0, 18)
 	title.Position = UDim2.new(0, 8, 0, 4)
 	title.BackgroundTransparency = 1
 	title.TextXAlignment = Enum.TextXAlignment.Left
@@ -85,35 +94,80 @@ local function createJobIdGui()
 	title.Text = "JOB ID: " .. (game.JobId ~= "" and game.JobId or "N/A")
 	title.Parent = frame
 
-	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, -16, 0, 28)
-	btn.Position = UDim2.new(0, 8, 0, 30)
-	btn.BackgroundColor3 = Color3.fromRGB(37, 99, 235)
-	btn.BorderSizePixel = 0
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 12
-	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	btn.Text = "Copy Job ID"
-	btn.Parent = frame
+	local toggleBtn = Instance.new("TextButton")
+	toggleBtn.Name = "ToggleAutoTradeBtn"
+	toggleBtn.Size = UDim2.new(1, -16, 0, 28)
+	toggleBtn.Position = UDim2.new(0, 8, 0, 26)
+	toggleBtn.BackgroundColor3 = Color3.fromRGB(22, 163, 74)
+	toggleBtn.BorderSizePixel = 0
+	toggleBtn.Font = Enum.Font.GothamBold
+	toggleBtn.TextSize = 12
+	toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	toggleBtn.Text = "START AUTO TRADE"
+	toggleBtn.Parent = frame
 
-	local btnCorner = Instance.new("UICorner")
-	btnCorner.CornerRadius = UDim.new(0, 6)
-	btnCorner.Parent = btn
+	local toggleCorner = Instance.new("UICorner")
+	toggleCorner.CornerRadius = UDim.new(0, 6)
+	toggleCorner.Parent = toggleBtn
 
-	btn.MouseButton1Click:Connect(function()
+	local copyBtn = Instance.new("TextButton")
+	copyBtn.Name = "CopyJobIdBtn"
+	copyBtn.Size = UDim2.new(1, -16, 0, 28)
+	copyBtn.Position = UDim2.new(0, 8, 0, 60)
+	copyBtn.BackgroundColor3 = Color3.fromRGB(37, 99, 235)
+	copyBtn.BorderSizePixel = 0
+	copyBtn.Font = Enum.Font.GothamBold
+	copyBtn.TextSize = 12
+	copyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	copyBtn.Text = "Copy Job ID"
+	copyBtn.Parent = frame
+
+	local copyCorner = Instance.new("UICorner")
+	copyCorner.CornerRadius = UDim.new(0, 6)
+	copyCorner.Parent = copyBtn
+
+	local function refreshToggleVisual()
+		if autoTradeRunning then
+			toggleBtn.Text = "STOP AUTO TRADE (RUNNING)"
+			toggleBtn.BackgroundColor3 = Color3.fromRGB(220, 38, 38)
+		else
+			toggleBtn.Text = "START AUTO TRADE"
+			toggleBtn.BackgroundColor3 = Color3.fromRGB(22, 163, 74)
+		end
+	end
+
+	toggleBtn.MouseButton1Click:Connect(function()
+		autoTradeRunning = not autoTradeRunning
+		table.clear(triedCooldown)
+		if not autoTradeRunning then
+			inTrade = false
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if hum and root then
+				pcall(function()
+					hum:MoveTo(root.Position)
+				end)
+			end
+		end
+		refreshToggleVisual()
+		print("[Receiver] Auto Trade:", autoTradeRunning and "STARTED" or "STOPPED")
+	end)
+
+	copyBtn.MouseButton1Click:Connect(function()
 		local jid = tostring(game.JobId)
 		if type(copyFunc) == "function" and jid ~= "" then
 			pcall(copyFunc, jid)
-			btn.Text = "Copied!"
-			btn.BackgroundColor3 = Color3.fromRGB(22, 163, 74)
+			copyBtn.Text = "Copied!"
+			copyBtn.BackgroundColor3 = Color3.fromRGB(22, 163, 74)
 			print("[Receiver] Copied JobId: " .. jid)
 		else
-			btn.Text = "Clipboard N/A"
-			btn.BackgroundColor3 = Color3.fromRGB(185, 28, 28)
+			copyBtn.Text = "Clipboard N/A"
+			copyBtn.BackgroundColor3 = Color3.fromRGB(185, 28, 28)
 		end
 		task.wait(1.2)
-		btn.Text = "Copy Job ID"
-		btn.BackgroundColor3 = Color3.fromRGB(37, 99, 235)
+		copyBtn.Text = "Copy Job ID"
+		copyBtn.BackgroundColor3 = Color3.fromRGB(37, 99, 235)
 	end)
 
 	game:GetPropertyChangedSignal("JobId"):Connect(function()
@@ -122,7 +176,7 @@ local function createJobIdGui()
 	end)
 end
 
-createJobIdGui()
+createReceiverGui()
 logJobId("Aktif")
 
 local function hasStat(name)
@@ -214,13 +268,17 @@ local function getRoot(char)
 end
 
 local function walkToPlayer(targetPlayer)
-	local myChar = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-	local myHum = myChar:WaitForChild("Humanoid")
+	if not autoTradeRunning or not targetPlayer or not targetPlayer.Parent then
+		return false
+	end
+
+	local myChar = LocalPlayer.Character
+	local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
 	local myRoot = getRoot(myChar)
 	local targetChar = targetPlayer.Character
 	local targetRoot = targetChar and getRoot(targetChar)
 
-	if not myRoot or not targetRoot then
+	if not myHum or not myRoot or not targetRoot then
 		return false
 	end
 
@@ -238,16 +296,26 @@ local function walkToPlayer(targetPlayer)
 		path:ComputeAsync(myRoot.Position, targetRoot.Position)
 	end)
 
+	local deadline = os.clock() + 10
+
 	if ok and path.Status == Enum.PathStatus.Success then
 		for _, wp in ipairs(path:GetWaypoints()) do
-			if not targetPlayer.Parent then
+			if not autoTradeRunning or inTrade or not targetPlayer.Parent then
 				return false
 			end
+			if os.clock() > deadline then
+				break
+			end
+
+			myChar = LocalPlayer.Character
+			myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+			myRoot = getRoot(myChar)
 			targetChar = targetPlayer.Character
 			targetRoot = targetChar and getRoot(targetChar)
-			if not targetRoot then
+			if not myHum or not myRoot or not targetRoot then
 				return false
 			end
+
 			if (myRoot.Position - targetRoot.Position).Magnitude <= 6 then
 				return true
 			end
@@ -256,21 +324,42 @@ local function walkToPlayer(targetPlayer)
 			if wp.Action == Enum.PathWaypointAction.Jump then
 				myHum.Jump = true
 			end
-			myHum.MoveToFinished:Wait()
+
+			local moved = false
+			local conn = myHum.MoveToFinished:Connect(function()
+				moved = true
+			end)
+			local stepStart = os.clock()
+			while not moved and (os.clock() - stepStart) < 2.5 and autoTradeRunning and not inTrade do
+				task.wait(0.05)
+			end
+			conn:Disconnect()
 		end
 	else
 		myHum:MoveTo(targetRoot.Position)
-		myHum.MoveToFinished:Wait()
+		local moved = false
+		local conn = myHum.MoveToFinished:Connect(function()
+			moved = true
+		end)
+		local stepStart = os.clock()
+		while not moved and (os.clock() - stepStart) < 3 and autoTradeRunning and not inTrade do
+			task.wait(0.05)
+		end
+		conn:Disconnect()
 	end
 
 	myRoot = getRoot(LocalPlayer.Character)
 	targetRoot = getRoot(targetPlayer.Character)
-	return (myRoot and targetRoot and (myRoot.Position - targetRoot.Position).Magnitude <= 8) or false
+	return (myRoot and targetRoot and (myRoot.Position - targetRoot.Position).Magnitude <= 9) or false
 end
 
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
 local function sendTradeRequestTo(targetPlayer)
+	if not targetPlayer or not targetPlayer.Parent then
+		return
+	end
+
 	local triggeredPrompt = false
 	if typeof(fireproximityprompt) == "function" and targetPlayer.Character then
 		for _, desc in ipairs(targetPlayer.Character:GetDescendants()) do
@@ -284,25 +373,28 @@ local function sendTradeRequestTo(targetPlayer)
 		end
 	end
 
-	if not triggeredPrompt then
-		pcall(function()
-			tradeRemote:FireServer("request", targetPlayer)
-			tradeRemote:FireServer("request", targetPlayer.UserId)
+	pcall(function()
+		tradeRemote:FireServer("request", targetPlayer)
+		tradeRemote:FireServer("request", targetPlayer.UserId)
+		if not triggeredPrompt then
 			tradeRemote:FireServer("invite", targetPlayer)
-		end)
-	end
+		end
+	end)
 end
-
-local inTrade = false
-local activePartner = nil
-local lastPoints = 0
-local lastChocolate = 0
-local sentReady = false
 
 tradeRemote.OnClientEvent:Connect(function(action, data)
 	if action == "state" and type(data) == "table" then
 		inTrade = true
 		activePartner = data.partner
+		local partnerPlayer = resolvePlayer(activePartner)
+		if partnerPlayer then
+			activePartnerName = partnerPlayer.Name
+		elseif type(data.partnerName) == "string" and data.partnerName ~= "" then
+			activePartnerName = data.partnerName
+		elseif activePartner ~= nil and not activePartnerName then
+			activePartnerName = tostring(activePartner)
+		end
+
 		local theirs = data.theirs or {}
 		local pts = tonumber(theirs.points) or 0
 		local choc = tonumber(theirs.chocolate) or 0
@@ -323,9 +415,9 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 			end
 		end
 	elseif action == "closed" then
-		if activePartner then
+		if activePartner or activePartnerName then
 			local partnerPlayer = resolvePlayer(activePartner)
-			local senderName = partnerPlayer and partnerPlayer.Name or tostring(activePartner)
+			local senderName = (partnerPlayer and partnerPlayer.Name) or activePartnerName or tostring(activePartner)
 			if not partnerPlayer or isTargetAllowed(partnerPlayer) then
 				if hasStat("TimePoints") and lastPoints > 0 then
 					sendWebhook("TimePoints", lastPoints, getHolding("TimePoints"), senderName)
@@ -337,34 +429,68 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 		end
 		inTrade = false
 		activePartner = nil
+		activePartnerName = nil
 		lastPoints = 0
 		lastChocolate = 0
 		sentReady = false
 	end
 end)
 
-local triedCooldown = {}
+Players.PlayerRemoving:Connect(function(plr)
+	triedCooldown[plr.UserId] = nil
+	if activePartner == plr.UserId or activePartner == plr or activePartnerName == plr.Name then
+		inTrade = false
+		activePartner = nil
+		activePartnerName = nil
+		lastPoints = 0
+		lastChocolate = 0
+		sentReady = false
+	end
+end)
 
 task.spawn(function()
 	while true do
-		if not inTrade then
+		if autoTradeRunning and not inTrade then
+			local foundCandidate = false
 			for _, plr in ipairs(Players:GetPlayers()) do
-				if inTrade then break end
+				if not autoTradeRunning or inTrade then break end
 				if isTargetAllowed(plr) then
+					foundCandidate = true
 					local lastTry = triedCooldown[plr.UserId] or 0
-					if (os.clock() - lastTry) > 6 then
+					if (os.clock() - lastTry) > 3 then
 						triedCooldown[plr.UserId] = os.clock()
-						if walkToPlayer(plr) then
+						if walkToPlayer(plr) and autoTradeRunning and not inTrade then
 							sendTradeRequestTo(plr)
 							local waitStart = os.clock()
-							while not inTrade and (os.clock() - waitStart) < 3 do
+							while autoTradeRunning and not inTrade and (os.clock() - waitStart) < 2.5 do
 								task.wait(0.1)
 							end
-							while inTrade do
+							local tradeStart = os.clock()
+							while autoTradeRunning and inTrade and (os.clock() - tradeStart) < 20 do
 								task.wait(0.1)
+							end
+							if inTrade and (os.clock() - tradeStart) >= 20 then
+								inTrade = false
+								sentReady = false
 							end
 						end
 					end
+				end
+			end
+
+			-- Jika semua player baru saja dicoba dalam siklus singkat, reset cooldown agar tidak diem menunggu lama
+			if not foundCandidate then
+				task.wait(0.5)
+			else
+				local anyReady = false
+				for _, plr in ipairs(Players:GetPlayers()) do
+					if isTargetAllowed(plr) and (os.clock() - (triedCooldown[plr.UserId] or 0)) <= 3 then
+						anyReady = true
+						break
+					end
+				end
+				if anyReady then
+					table.clear(triedCooldown)
 				end
 			end
 		end
