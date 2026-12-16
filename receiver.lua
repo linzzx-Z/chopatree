@@ -4,7 +4,6 @@
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 
@@ -12,10 +11,9 @@ local LocalPlayer = Players.LocalPlayer
 local Config = getgenv().ReceiverConfig or {}
 
 local WEBHOOK_URL = Config.Webhook or ""
-local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocholate" }
+local AUTO_TRADE = Config.AutoTrade or {}
 local ALLOWED_SENDERS = Config.AllowedSenders or {}
 local AUTO_ACCEPT = (Config.AutoAccept ~= false)
-local MAX_PLAYERS = Config.MaxPlayers or 3
 local FPS_CAP = Config.FpsCap or 5
 
 if type(setfpscap) == "function" then
@@ -30,11 +28,10 @@ local function logJobId(prefix)
 	if jid == "" then
 		jid = "Studio/Local"
 	end
-	print(string.format("[Receiver] %s | JobId: %s | Players: %d/%d",
+	print(string.format("[Receiver] %s | JobId: %s | Players: %d",
 		prefix or "Aktif",
 		jid,
-		#Players:GetPlayers(),
-		MAX_PLAYERS
+		#Players:GetPlayers()
 	))
 end
 
@@ -128,6 +125,9 @@ createJobIdGui()
 logJobId("Aktif")
 
 local function hasStat(name)
+	if #AUTO_TRADE == 0 then
+		return true
+	end
 	for _, item in ipairs(AUTO_TRADE) do
 		if string.lower(tostring(item)) == string.lower(name) then
 			return true
@@ -157,42 +157,6 @@ local function getHolding(attrName)
 		return val
 	end
 	return tonumber(val) or 0
-end
-
-local hopping = false
-local function checkServerCount()
-	if hopping or #Players:GetPlayers() <= MAX_PLAYERS then
-		return false
-	end
-	hopping = true
-	logJobId("Server penuh (> " .. tostring(MAX_PLAYERS) .. "), hop server")
-
-	local candidates = {}
-	local ok, res = pcall(function()
-		local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100", game.PlaceId)
-		return HttpService:JSONDecode(game:HttpGet(url))
-	end)
-
-	if ok and res and type(res.data) == "table" then
-		for _, srv in ipairs(res.data) do
-			local playing = tonumber(srv.playing) or 999
-			local maxP = tonumber(srv.maxPlayers) or 99
-			if srv.id ~= game.JobId and playing < maxP and playing < MAX_PLAYERS then
-				table.insert(candidates, srv.id)
-			end
-		end
-	end
-
-	if #candidates > 0 then
-		pcall(function()
-			TeleportService:TeleportToPlaceInstance(game.PlaceId, candidates[math.random(1, #candidates)], LocalPlayer)
-		end)
-	else
-		pcall(function()
-			TeleportService:Teleport(game.PlaceId, LocalPlayer)
-		end)
-	end
-	return true
 end
 
 local function sendWebhook(titleLabel, amount, holding)
@@ -227,15 +191,6 @@ local function sendWebhook(titleLabel, amount, holding)
 		})
 	end)
 end
-
-if checkServerCount() then
-	return
-end
-
-Players.PlayerAdded:Connect(function()
-	task.wait()
-	checkServerCount()
-end)
 
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
