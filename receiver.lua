@@ -403,7 +403,7 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 		if choc > 0 then lastChocolate = choc end
 
 		if AUTO_ACCEPT and not data.readyMine and not sentReady then
-			local validOffer = (hasStat("TimePoints") and pts > 0) or (hasStat("Chocholate") and choc > 0)
+			local validOffer = (hasStat("TimePoints") and pts > 0) or (hasStat("Chocolate") and choc > 0)
 			if validOffer then
 				sentReady = true
 				pcall(function()
@@ -422,8 +422,8 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 				if hasStat("TimePoints") and lastPoints > 0 then
 					sendWebhook("TimePoints", lastPoints, getHolding("TimePoints"), senderName)
 				end
-				if hasStat("Chocholate") and lastChocolate > 0 then
-					sendWebhook("Chocholate", lastChocolate, getHolding("Chocholate"), senderName)
+				if hasStat("Chocolate") and lastChocolate > 0 then
+					sendWebhook("Chocolate", lastChocolate, getHolding("Chocolate"), senderName)
 				end
 			end
 		end
@@ -478,7 +478,6 @@ task.spawn(function()
 				end
 			end
 
-			-- Jika semua player baru saja dicoba dalam siklus singkat, reset cooldown agar tidak diem menunggu lama
 			if not foundCandidate then
 				task.wait(0.5)
 			else
