@@ -136,15 +136,31 @@ local function hasStat(name)
 	return false
 end
 
-local function isAllowed(userId)
+local function resolvePlayer(ref)
+	if typeof(ref) == "Instance" and ref:IsA("Player") then
+		return ref
+	end
+	local num = tonumber(ref)
+	if num then
+		return Players:GetPlayerByUserId(num)
+	end
+	if type(ref) == "string" and ref ~= "" then
+		return Players:FindFirstChild(ref)
+	end
+	return nil
+end
+
+local function isAllowed(ref)
 	if #ALLOWED_SENDERS == 0 then
 		return true
 	end
-	local p = Players:GetPlayerByUserId(userId)
-	local pName = p and string.lower(p.Name) or ""
+	local p = resolvePlayer(ref)
+	local pId = p and p.UserId or tonumber(ref)
+	local pName = p and string.lower(p.Name) or string.lower(tostring(ref))
+
 	for _, entry in ipairs(ALLOWED_SENDERS) do
 		local s = tostring(entry)
-		if tonumber(s) == tonumber(userId) or (pName ~= "" and string.lower(s) == pName) then
+		if (pId and tonumber(s) == pId) or (pName ~= "" and string.lower(s) == pName) then
 			return true
 		end
 	end
@@ -192,14 +208,93 @@ local function sendWebhook(titleLabel, amount, holding)
 	end)
 end
 
-local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
+local remotesFolder = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes")
+local tradeRemote = remotesFolder:WaitForChild("Trade")
+
+local function clickButtonAllSignals(btn)
+	if type(getconnections) ~= "function" then
+		return
+	end
+	local signals = { "Activated", "MouseButton1Click", "MouseButton1Up", "MouseButton1Down", "TouchTap" }
+	for _, sigName in ipairs(signals) do
+		local ok, sig = pcall(function() return btn[sigName] end)
+		if ok and sig then
+			for _, conn in ipairs(getconnections(sig)) do
+				pcall(function()
+					conn:Fire()
+				end)
+			end
+		end
+	end
+end
+
+local function isTrulyVisible(guiObj)
+	local cur = guiObj
+	while cur and cur:IsA("GuiObject") do
+		if not cur.Visible then
+			return false
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local function scanAndAcceptPopup()
+	local pGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not pGui then return false end
+
+	-- Cari teks "wants to trade!" atau tombol Accept yang aktif di layar
+	local hasTradePrompt = false
+	for _, obj in ipairs(pGui:GetDescendants()) do
+		if obj:IsA("TextLabel") and isTrulyVisible(obj) then
+			if string.find(string.lower(obj.Text), "wants to trade", 1, true) then
+				hasTradePrompt = true
+				break
+			end
+		end
+	end
+
+	for _, obj in ipairs(pGui:GetDescendants()) do
+		if (obj:IsA("TextButton") or obj:IsA("ImageButton")) and isTrulyVisible(obj) then
+			local labelText = obj:IsA("TextButton") and obj.Text or ""
+			if labelText == "" then
+				local subLbl = obj:FindFirstChildWhichIsA("TextLabel")
+				if subLbl then labelText = subLbl.Text end
+			end
+			local combined = string.lower(obj.Name .. " " .. labelText)
+			if string.find(combined, "accept", 1, true) and not string.find(combined, "decline", 1, true) then
+				if hasTradePrompt or string.lower(labelText) == "accept" then
+					clickButtonAllSignals(obj)
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
 
 local activePartner = nil
 local lastPoints = 0
 local lastChocolate = 0
 local sentReady = false
 
-tradeRemote.OnClientEvent:Connect(function(action, data)
+-- Pantau langsung setiap GUI baru / perubahan visibility di PlayerGui (instan tanpa polling lambat)
+local pGui = LocalPlayer:WaitForChild("PlayerGui")
+pGui.DescendantAdded:Connect(function(desc)
+	if not AUTO_ACCEPT then return end
+	if desc:IsA("GuiObject") then
+		task.defer(scanAndAcceptPopup)
+	end
+end)
+
+task.spawn(function()
+	while AUTO_ACCEPT do
+		scanAndAcceptPopup()
+		task.wait(0.2)
+	end
+end)
+
+tradeRemote.OnClientEvent:Connect(function(action, data, extra)
 	if action == "state" and type(data) == "table" then
 		local partnerId = data.partner
 		if partnerId and not isAllowed(partnerId) then
@@ -229,6 +324,7 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 				end)
 			end
 		end
+		return
 	elseif action == "closed" then
 		if activePartner and isAllowed(activePartner) then
 			if hasStat("TimePoints") and lastPoints > 0 then
@@ -242,5 +338,33 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 		lastPoints = 0
 		lastChocolate = 0
 		sentReady = false
+		return
+	end
+
+	-- Event selain "state" dan "closed" (misal invite / request masuk)
+	print("[Receiver] Trade event masuk:", tostring(action), tostring(data), tostring(extra))
+	local senderCandidate = (type(data) == "table" and (data.sender or data.from or data.partner or data.userId or data.player)) or data or action
+	local senderPlayer = resolvePlayer(senderCandidate)
+
+	if senderCandidate and not isAllowed(senderCandidate) then
+		pcall(function()
+			tradeRemote:FireServer("decline", senderPlayer or senderCandidate)
+			tradeRemote:FireServer("cancel")
+		end)
+		return
+	end
+
+	if AUTO_ACCEPT then
+		scanAndAcceptPopup()
+		pcall(function()
+			if senderPlayer then
+				tradeRemote:FireServer("accept", senderPlayer)
+				tradeRemote:FireServer("accept", senderPlayer.UserId)
+			end
+			if data ~= nil then
+				tradeRemote:FireServer("accept", data)
+			end
+			tradeRemote:FireServer("accept")
+		end)
 	end
 end)
