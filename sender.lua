@@ -1,16 +1,14 @@
--- ═══════════════════════════════════════════════════
--- AUTO TRADE SENDER
+l-- ═══════════════════════════════════════════════════
+-- AUTO TRADE SENDER (STAY & AUTO ACCEPT)
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local PathfindingService = game:GetService("PathfindingService")
 local TeleportService = game:GetService("TeleportService")
 
 local LocalPlayer = Players.LocalPlayer
 local Config = getgenv().TradeConfig or {}
 
-local RECEIVER_NAME = Config.Receiver or ""
 local PLACE_ID = Config.PlaceId or game.PlaceId
 local JOB_ID = Config.JobId or ""
 local AUTO_TRADE = Config.AutoTrade or {}
@@ -95,73 +93,76 @@ local function ensureTargetServer()
 	return true
 end
 
-local function getRoot(char)
-	return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChildWhichIsA("BasePart"))
+local function resolvePlayer(ref)
+	if typeof(ref) == "Instance" and ref:IsA("Player") then
+		return ref
+	end
+	local num = tonumber(ref)
+	if num then
+		return Players:GetPlayerByUserId(num)
+	end
+	if type(ref) == "string" and ref ~= "" then
+		return Players:FindFirstChild(ref)
+	end
+	return nil
 end
 
-local function walkToPlayer(targetPlayer)
-	local myChar = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
-	local myHum = myChar:WaitForChild("Humanoid")
-	local myRoot = getRoot(myChar)
-	local targetChar = targetPlayer.Character
-	local targetRoot = targetChar and getRoot(targetChar)
-
-	if not myRoot or not targetRoot then
-		return false
+local function clickButtonAllSignals(btn)
+	if type(getconnections) ~= "function" then
+		return
 	end
-
-	if (myRoot.Position - targetRoot.Position).Magnitude <= 6 then
-		return true
-	end
-
-	local path = PathfindingService:CreatePath({
-		AgentRadius = 2,
-		AgentHeight = 5,
-		AgentCanJump = true,
-	})
-
-	local ok = pcall(function()
-		path:ComputeAsync(myRoot.Position, targetRoot.Position)
-	end)
-
-	if ok and path.Status == Enum.PathStatus.Success then
-		for _, wp in ipairs(path:GetWaypoints()) do
-			targetChar = targetPlayer.Character
-			targetRoot = targetChar and getRoot(targetChar)
-			if not targetRoot then
-				return false
+	local signals = { "Activated", "MouseButton1Click", "MouseButton1Up", "MouseButton1Down", "TouchTap" }
+	for _, sigName in ipairs(signals) do
+		local ok, sig = pcall(function() return btn[sigName] end)
+		if ok and sig then
+			for _, conn in ipairs(getconnections(sig)) do
+				pcall(function()
+					conn:Fire()
+				end)
 			end
-			if (myRoot.Position - targetRoot.Position).Magnitude <= 6 then
-				return true
-			end
-
-			myHum:MoveTo(wp.Position)
-			if wp.Action == Enum.PathWaypointAction.Jump then
-				myHum.Jump = true
-			end
-			myHum.MoveToFinished:Wait()
 		end
-	else
-		myHum:MoveTo(targetRoot.Position)
-		myHum.MoveToFinished:Wait()
 	end
-
-	myRoot = getRoot(LocalPlayer.Character)
-	targetRoot = getRoot(targetPlayer.Character)
-	return (myRoot and targetRoot and (myRoot.Position - targetRoot.Position).Magnitude <= 8) or false
 end
 
-local function triggerPrompt(targetPlayer)
-	local targetChar = targetPlayer.Character
-	if not targetChar or typeof(fireproximityprompt) ~= "function" then
-		return false
+local function isTrulyVisible(guiObj)
+	local cur = guiObj
+	while cur and cur:IsA("GuiObject") do
+		if not cur.Visible then
+			return false
+		end
+		cur = cur.Parent
 	end
-	for _, desc in ipairs(targetChar:GetDescendants()) do
-		if desc:IsA("ProximityPrompt") then
-			pcall(function()
-				fireproximityprompt(desc)
-			end)
-			return true
+	return true
+end
+
+local function scanAndAcceptPopup()
+	local pGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not pGui then return false end
+
+	local hasTradePrompt = false
+	for _, obj in ipairs(pGui:GetDescendants()) do
+		if obj:IsA("TextLabel") and isTrulyVisible(obj) then
+			if string.find(string.lower(obj.Text), "wants to trade", 1, true) then
+				hasTradePrompt = true
+				break
+			end
+		end
+	end
+
+	for _, obj in ipairs(pGui:GetDescendants()) do
+		if (obj:IsA("TextButton") or obj:IsA("ImageButton")) and isTrulyVisible(obj) then
+			local labelText = obj:IsA("TextButton") and obj.Text or ""
+			if labelText == "" then
+				local subLbl = obj:FindFirstChildWhichIsA("TextLabel")
+				if subLbl then labelText = subLbl.Text end
+			end
+			local combined = string.lower(obj.Name .. " " .. labelText)
+			if string.find(combined, "accept", 1, true) and not string.find(combined, "decline", 1, true) then
+				if hasTradePrompt or string.lower(labelText) == "accept" then
+					clickButtonAllSignals(obj)
+					return true
+				end
+			end
 		end
 	end
 	return false
@@ -169,20 +170,87 @@ end
 
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
-local inTrade = false
-local stateOpened = false
+local offeredInSession = false
+local sentReadyInSession = false
 local done = false
 
-tradeRemote.OnClientEvent:Connect(function(action)
-	if action == "state" then
-		stateOpened = true
-	elseif action == "closed" then
-		inTrade = false
-		stateOpened = false
+local function pushOfferAndReady()
+	local ptsVal = hasStat("TimePoints") and getAmount("TimePoints") or 0
+	local chocVal = hasStat("Chocholate") and getAmount("Chocholate") or 0
+
+	if ptsVal <= 0 and chocVal <= 0 then
+		return
+	end
+
+	local payload = {
+		pets = {},
+		chocolate = chocVal,
+		fruits = {},
+		points = ptsVal,
+		eggs = {}
+	}
+
+	if not offeredInSession then
+		offeredInSession = true
+		pcall(function()
+			tradeRemote:FireServer("offer", payload)
+		end)
+	end
+
+	task.wait(0.1)
+
+	if not sentReadyInSession then
+		sentReadyInSession = true
+		pcall(function()
+			tradeRemote:FireServer("ready", true, {
+				chocolate = chocVal,
+				points = ptsVal
+			})
+		end)
+	end
+end
+
+local pGui = LocalPlayer:WaitForChild("PlayerGui")
+pGui.DescendantAdded:Connect(function(desc)
+	if desc:IsA("GuiObject") then
+		task.defer(scanAndAcceptPopup)
 	end
 end)
 
-print("[Sender] Aktif")
+task.spawn(function()
+	while not done do
+		scanAndAcceptPopup()
+		task.wait(0.2)
+	end
+end)
+
+tradeRemote.OnClientEvent:Connect(function(action, data)
+	if action == "state" and type(data) == "table" then
+		pushOfferAndReady()
+		return
+	elseif action == "closed" then
+		offeredInSession = false
+		sentReadyInSession = false
+		return
+	end
+
+	-- Auto-accept undangan trade masuk dari Receiver
+	local inviterRef = (type(data) == "table" and (data.sender or data.from or data.partner or data.userId or data.player)) or data or action
+	local inviterPlayer = resolvePlayer(inviterRef)
+	scanAndAcceptPopup()
+	pcall(function()
+		if inviterPlayer then
+			tradeRemote:FireServer("accept", inviterPlayer)
+			tradeRemote:FireServer("accept", inviterPlayer.UserId)
+		end
+		if data ~= nil then
+			tradeRemote:FireServer("accept", data)
+		end
+		tradeRemote:FireServer("accept")
+	end)
+end)
+
+print("[Sender] Aktif (Diam + Auto-Accept)")
 
 while not done do
 	if not ensureTargetServer() then
@@ -193,51 +261,11 @@ while not done do
 	local ptsVal = hasStat("TimePoints") and getAmount("TimePoints") or 0
 	local chocVal = hasStat("Chocholate") and getAmount("Chocholate") or 0
 
-	if ptsVal <= 0 and chocVal <= 0 then
+	if ptsVal <= 0 and chocVal <= 0 and not offeredInSession then
 		done = true
 		finishAccount("TimePoints and Chocholate traded")
 		break
 	end
 
-	local receiverPlayer = Players:FindFirstChild(RECEIVER_NAME)
-	if receiverPlayer and not inTrade then
-		if walkToPlayer(receiverPlayer) then
-			stateOpened = false
-			triggerPrompt(receiverPlayer)
-
-			-- Tunggu maksimal 1.5 detik sampai event "state" terbuka, atau lanjut jika sudah terbuka
-			local waitOpen = os.clock()
-			while not stateOpened and (os.clock() - waitOpen) < 1.5 do
-				task.wait(0.05)
-			end
-
-			inTrade = true
-			local payload = {
-				pets = {},
-				chocolate = chocVal,
-				fruits = {},
-				points = ptsVal,
-				eggs = {}
-			}
-
-			pcall(function()
-				tradeRemote:FireServer("offer", payload)
-			end)
-			task.wait(0.15)
-			pcall(function()
-				tradeRemote:FireServer("ready", true, {
-					chocolate = chocVal,
-					points = ptsVal
-				})
-			end)
-
-			local startTick = os.clock()
-			while inTrade and (os.clock() - startTick) < 10 do
-				task.wait(0.1)
-			end
-			inTrade = false
-		end
-	end
-
-	task.wait(0.1)
+	task.wait(0.25)
 end
