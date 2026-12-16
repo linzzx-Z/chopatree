@@ -1,9 +1,10 @@
 -- ═══════════════════════════════════════════════════
--- AUTO TRADE RECEIVER
+-- AUTO TRADE RECEIVER (WALK TO PLAYERS & SEND TRADE)
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 
@@ -12,7 +13,7 @@ local Config = getgenv().ReceiverConfig or {}
 
 local WEBHOOK_URL = Config.Webhook or ""
 local AUTO_TRADE = Config.AutoTrade or {}
-local ALLOWED_SENDERS = Config.AllowedSenders or {}
+local ALLOWED_SENDERS = Config.AllowedSenders or {} -- opsional: jika diisi, hanya targetkan player ini
 local AUTO_ACCEPT = (Config.AutoAccept ~= false)
 local FPS_CAP = Config.FpsCap or 5
 
@@ -150,17 +151,16 @@ local function resolvePlayer(ref)
 	return nil
 end
 
-local function isAllowed(ref)
+local function isTargetAllowed(player)
+	if not player or player == LocalPlayer then
+		return false
+	end
 	if #ALLOWED_SENDERS == 0 then
 		return true
 	end
-	local p = resolvePlayer(ref)
-	local pId = p and p.UserId or tonumber(ref)
-	local pName = p and string.lower(p.Name) or string.lower(tostring(ref))
-
 	for _, entry in ipairs(ALLOWED_SENDERS) do
 		local s = tostring(entry)
-		if (pId and tonumber(s) == pId) or (pName ~= "" and string.lower(s) == pName) then
+		if tonumber(s) == player.UserId or string.lower(s) == string.lower(player.Name) then
 			return true
 		end
 	end
@@ -208,103 +208,100 @@ local function sendWebhook(titleLabel, amount, holding)
 	end)
 end
 
-local remotesFolder = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes")
-local tradeRemote = remotesFolder:WaitForChild("Trade")
+local function getRoot(char)
+	return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChildWhichIsA("BasePart"))
+end
 
-local function clickButtonAllSignals(btn)
-	if type(getconnections) ~= "function" then
-		return
+local function walkToPlayer(targetPlayer)
+	local myChar = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+	local myHum = myChar:WaitForChild("Humanoid")
+	local myRoot = getRoot(myChar)
+	local targetChar = targetPlayer.Character
+	local targetRoot = targetChar and getRoot(targetChar)
+
+	if not myRoot or not targetRoot then
+		return false
 	end
-	local signals = { "Activated", "MouseButton1Click", "MouseButton1Up", "MouseButton1Down", "TouchTap" }
-	for _, sigName in ipairs(signals) do
-		local ok, sig = pcall(function() return btn[sigName] end)
-		if ok and sig then
-			for _, conn in ipairs(getconnections(sig)) do
-				pcall(function()
-					conn:Fire()
-				end)
+
+	if (myRoot.Position - targetRoot.Position).Magnitude <= 6 then
+		return true
+	end
+
+	local path = PathfindingService:CreatePath({
+		AgentRadius = 2,
+		AgentHeight = 5,
+		AgentCanJump = true,
+	})
+
+	local ok = pcall(function()
+		path:ComputeAsync(myRoot.Position, targetRoot.Position)
+	end)
+
+	if ok and path.Status == Enum.PathStatus.Success then
+		for _, wp in ipairs(path:GetWaypoints()) do
+			if not targetPlayer.Parent then
+				return false
 			end
+			targetChar = targetPlayer.Character
+			targetRoot = targetChar and getRoot(targetChar)
+			if not targetRoot then
+				return false
+			end
+			if (myRoot.Position - targetRoot.Position).Magnitude <= 6 then
+				return true
+			end
+
+			myHum:MoveTo(wp.Position)
+			if wp.Action == Enum.PathWaypointAction.Jump then
+				myHum.Jump = true
+			end
+			myHum.MoveToFinished:Wait()
 		end
+	else
+		myHum:MoveTo(targetRoot.Position)
+		myHum.MoveToFinished:Wait()
 	end
+
+	myRoot = getRoot(LocalPlayer.Character)
+	targetRoot = getRoot(targetPlayer.Character)
+	return (myRoot and targetRoot and (myRoot.Position - targetRoot.Position).Magnitude <= 8) or false
 end
 
-local function isTrulyVisible(guiObj)
-	local cur = guiObj
-	while cur and cur:IsA("GuiObject") do
-		if not cur.Visible then
-			return false
-		end
-		cur = cur.Parent
-	end
-	return true
-end
+local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
-local function scanAndAcceptPopup()
-	local pGui = LocalPlayer:FindFirstChild("PlayerGui")
-	if not pGui then return false end
-
-	-- Cari teks "wants to trade!" atau tombol Accept yang aktif di layar
-	local hasTradePrompt = false
-	for _, obj in ipairs(pGui:GetDescendants()) do
-		if obj:IsA("TextLabel") and isTrulyVisible(obj) then
-			if string.find(string.lower(obj.Text), "wants to trade", 1, true) then
-				hasTradePrompt = true
+local function sendTradeRequestTo(targetPlayer)
+	local triggeredPrompt = false
+	if typeof(fireproximityprompt) == "function" and targetPlayer.Character then
+		for _, desc in ipairs(targetPlayer.Character:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") then
+				pcall(function()
+					fireproximityprompt(desc)
+				end)
+				triggeredPrompt = true
 				break
 			end
 		end
 	end
 
-	for _, obj in ipairs(pGui:GetDescendants()) do
-		if (obj:IsA("TextButton") or obj:IsA("ImageButton")) and isTrulyVisible(obj) then
-			local labelText = obj:IsA("TextButton") and obj.Text or ""
-			if labelText == "" then
-				local subLbl = obj:FindFirstChildWhichIsA("TextLabel")
-				if subLbl then labelText = subLbl.Text end
-			end
-			local combined = string.lower(obj.Name .. " " .. labelText)
-			if string.find(combined, "accept", 1, true) and not string.find(combined, "decline", 1, true) then
-				if hasTradePrompt or string.lower(labelText) == "accept" then
-					clickButtonAllSignals(obj)
-					return true
-				end
-			end
-		end
+	if not triggeredPrompt then
+		pcall(function()
+			tradeRemote:FireServer("request", targetPlayer)
+			tradeRemote:FireServer("request", targetPlayer.UserId)
+			tradeRemote:FireServer("invite", targetPlayer)
+		end)
 	end
-	return false
 end
 
+local inTrade = false
 local activePartner = nil
 local lastPoints = 0
 local lastChocolate = 0
 local sentReady = false
 
--- Pantau langsung setiap GUI baru / perubahan visibility di PlayerGui (instan tanpa polling lambat)
-local pGui = LocalPlayer:WaitForChild("PlayerGui")
-pGui.DescendantAdded:Connect(function(desc)
-	if not AUTO_ACCEPT then return end
-	if desc:IsA("GuiObject") then
-		task.defer(scanAndAcceptPopup)
-	end
-end)
-
-task.spawn(function()
-	while AUTO_ACCEPT do
-		scanAndAcceptPopup()
-		task.wait(0.2)
-	end
-end)
-
-tradeRemote.OnClientEvent:Connect(function(action, data, extra)
+tradeRemote.OnClientEvent:Connect(function(action, data)
 	if action == "state" and type(data) == "table" then
-		local partnerId = data.partner
-		if partnerId and not isAllowed(partnerId) then
-			pcall(function()
-				tradeRemote:FireServer("cancel")
-			end)
-			return
-		end
-
-		activePartner = partnerId
+		inTrade = true
+		activePartner = data.partner
 		local theirs = data.theirs or {}
 		local pts = tonumber(theirs.points) or 0
 		local choc = tonumber(theirs.chocolate) or 0
@@ -324,47 +321,51 @@ tradeRemote.OnClientEvent:Connect(function(action, data, extra)
 				end)
 			end
 		end
-		return
 	elseif action == "closed" then
-		if activePartner and isAllowed(activePartner) then
-			if hasStat("TimePoints") and lastPoints > 0 then
-				sendWebhook("TimePoints", lastPoints, getHolding("TimePoints"))
-			end
-			if hasStat("Chocholate") and lastChocolate > 0 then
-				sendWebhook("Chocholate", lastChocolate, getHolding("Chocholate"))
+		if activePartner then
+			local partnerPlayer = resolvePlayer(activePartner)
+			if not partnerPlayer or isTargetAllowed(partnerPlayer) then
+				if hasStat("TimePoints") and lastPoints > 0 then
+					sendWebhook("TimePoints", lastPoints, getHolding("TimePoints"))
+				end
+				if hasStat("Chocholate") and lastChocolate > 0 then
+					sendWebhook("Chocholate", lastChocolate, getHolding("Chocholate"))
+				end
 			end
 		end
+		inTrade = false
 		activePartner = nil
 		lastPoints = 0
 		lastChocolate = 0
 		sentReady = false
-		return
 	end
+end)
 
-	-- Event selain "state" dan "closed" (misal invite / request masuk)
-	print("[Receiver] Trade event masuk:", tostring(action), tostring(data), tostring(extra))
-	local senderCandidate = (type(data) == "table" and (data.sender or data.from or data.partner or data.userId or data.player)) or data or action
-	local senderPlayer = resolvePlayer(senderCandidate)
+local triedCooldown = {}
 
-	if senderCandidate and not isAllowed(senderCandidate) then
-		pcall(function()
-			tradeRemote:FireServer("decline", senderPlayer or senderCandidate)
-			tradeRemote:FireServer("cancel")
-		end)
-		return
-	end
-
-	if AUTO_ACCEPT then
-		scanAndAcceptPopup()
-		pcall(function()
-			if senderPlayer then
-				tradeRemote:FireServer("accept", senderPlayer)
-				tradeRemote:FireServer("accept", senderPlayer.UserId)
+task.spawn(function()
+	while true do
+		if not inTrade then
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if inTrade then break end
+				if isTargetAllowed(plr) then
+					local lastTry = triedCooldown[plr.UserId] or 0
+					if (os.clock() - lastTry) > 6 then
+						triedCooldown[plr.UserId] = os.clock()
+						if walkToPlayer(plr) then
+							sendTradeRequestTo(plr)
+							local waitStart = os.clock()
+							while not inTrade and (os.clock() - waitStart) < 3 do
+								task.wait(0.1)
+							end
+							while inTrade do
+								task.wait(0.1)
+							end
+						end
+					end
+				end
 			end
-			if data ~= nil then
-				tradeRemote:FireServer("accept", data)
-			end
-			tradeRemote:FireServer("accept")
-		end)
+		end
+		task.wait(0.2)
 	end
 end)
