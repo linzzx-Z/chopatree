@@ -1,5 +1,5 @@
 -- ═══════════════════════════════════════════════════
--- AUTO TRADE SENDER (STAY & AUTO ACCEPT)
+-- AUTO TRADE SENDER (STAY & AUTO ACCEPT + ONLY ACCEPT)
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -11,6 +11,7 @@ local Config = getgenv().TradeConfig or {}
 
 local PLACE_ID = Config.PlaceId or game.PlaceId
 local JOB_ID = Config.JobId or ""
+local ONLY_ACCEPT = Config.OnlyAccept or {}
 local AUTO_TRADE = Config.AutoTrade or {}
 local MAX_AMOUNT = Config.MaxAmount or 0
 local FINISH_ON_DONE = (Config.FinishOnDone ~= false)
@@ -40,6 +41,37 @@ local function getAmount(attrName)
 		return math.min(num, MAX_AMOUNT)
 	end
 	return num
+end
+
+local function resolvePlayer(ref)
+	if typeof(ref) == "Instance" and ref:IsA("Player") then
+		return ref
+	end
+	local num = tonumber(ref)
+	if num then
+		return Players:GetPlayerByUserId(num)
+	end
+	if type(ref) == "string" and ref ~= "" then
+		return Players:FindFirstChild(ref)
+	end
+	return nil
+end
+
+local function isOnlyAcceptAllowed(ref)
+	if #ONLY_ACCEPT == 0 then
+		return true
+	end
+	local p = resolvePlayer(ref)
+	local pId = p and p.UserId or tonumber(ref)
+	local pName = p and string.lower(p.Name) or string.lower(tostring(ref))
+
+	for _, entry in ipairs(ONLY_ACCEPT) do
+		local s = tostring(entry)
+		if (pId and tonumber(s) == pId) or (pName ~= "" and string.lower(s) == pName) then
+			return true
+		end
+	end
+	return false
 end
 
 local function finishAccount(reason)
@@ -93,20 +125,6 @@ local function ensureTargetServer()
 	return true
 end
 
-local function resolvePlayer(ref)
-	if typeof(ref) == "Instance" and ref:IsA("Player") then
-		return ref
-	end
-	local num = tonumber(ref)
-	if num then
-		return Players:GetPlayerByUserId(num)
-	end
-	if type(ref) == "string" and ref ~= "" then
-		return Players:FindFirstChild(ref)
-	end
-	return nil
-end
-
 local function clickButtonAllSignals(btn)
 	if type(getconnections) ~= "function" then
 		return
@@ -135,15 +153,30 @@ local function isTrulyVisible(guiObj)
 	return true
 end
 
-local function scanAndAcceptPopup()
+local function scanAndHandlePopup()
 	local pGui = LocalPlayer:FindFirstChild("PlayerGui")
 	if not pGui then return false end
 
 	local hasTradePrompt = false
+	local promptAllowed = true
+
 	for _, obj in ipairs(pGui:GetDescendants()) do
 		if obj:IsA("TextLabel") and isTrulyVisible(obj) then
-			if string.find(string.lower(obj.Text), "wants to trade", 1, true) then
+			local low = string.lower(obj.Text)
+			if string.find(low, "wants to trade", 1, true) then
 				hasTradePrompt = true
+				if #ONLY_ACCEPT > 0 then
+					promptAllowed = false
+					for _, entry in ipairs(ONLY_ACCEPT) do
+						local s = string.lower(tostring(entry))
+						local plr = tonumber(entry) and Players:GetPlayerByUserId(tonumber(entry)) or Players:FindFirstChild(tostring(entry))
+						local targetName = plr and string.lower(plr.Name) or s
+						if targetName ~= "" and string.find(low, targetName, 1, true) then
+							promptAllowed = true
+							break
+						end
+					end
+				end
 				break
 			end
 		end
@@ -157,8 +190,16 @@ local function scanAndAcceptPopup()
 				if subLbl then labelText = subLbl.Text end
 			end
 			local combined = string.lower(obj.Name .. " " .. labelText)
-			if string.find(combined, "accept", 1, true) and not string.find(combined, "decline", 1, true) then
-				if hasTradePrompt or string.lower(labelText) == "accept" then
+
+			if promptAllowed then
+				if string.find(combined, "accept", 1, true) and not string.find(combined, "decline", 1, true) then
+					if hasTradePrompt or string.lower(labelText) == "accept" then
+						clickButtonAllSignals(obj)
+						return true
+					end
+				end
+			else
+				if string.find(combined, "decline", 1, true) or string.lower(labelText) == "decline" then
 					clickButtonAllSignals(obj)
 					return true
 				end
@@ -213,19 +254,26 @@ end
 local pGui = LocalPlayer:WaitForChild("PlayerGui")
 pGui.DescendantAdded:Connect(function(desc)
 	if desc:IsA("GuiObject") then
-		task.defer(scanAndAcceptPopup)
+		task.defer(scanAndHandlePopup)
 	end
 end)
 
 task.spawn(function()
 	while not done do
-		scanAndAcceptPopup()
+		scanAndHandlePopup()
 		task.wait(0.2)
 	end
 end)
 
 tradeRemote.OnClientEvent:Connect(function(action, data)
 	if action == "state" and type(data) == "table" then
+		local partnerId = data.partner
+		if partnerId and not isOnlyAcceptAllowed(partnerId) then
+			pcall(function()
+				tradeRemote:FireServer("cancel")
+			end)
+			return
+		end
 		pushOfferAndReady()
 		return
 	elseif action == "closed" then
@@ -234,10 +282,23 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 		return
 	end
 
-	-- Auto-accept undangan trade masuk dari Receiver
 	local inviterRef = (type(data) == "table" and (data.sender or data.from or data.partner or data.userId or data.player)) or data or action
 	local inviterPlayer = resolvePlayer(inviterRef)
-	scanAndAcceptPopup()
+
+	if inviterRef and not isOnlyAcceptAllowed(inviterRef) then
+		scanAndHandlePopup()
+		pcall(function()
+			if inviterPlayer then
+				tradeRemote:FireServer("decline", inviterPlayer)
+				tradeRemote:FireServer("decline", inviterPlayer.UserId)
+			end
+			tradeRemote:FireServer("decline")
+			tradeRemote:FireServer("cancel")
+		end)
+		return
+	end
+
+	scanAndHandlePopup()
 	pcall(function()
 		if inviterPlayer then
 			tradeRemote:FireServer("accept", inviterPlayer)
@@ -250,7 +311,7 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 	end)
 end)
 
-print("[Sender] Aktif (Diam + Auto-Accept)")
+print("[Sender] Aktif (Diam + OnlyAccept)")
 
 while not done do
 	if not ensureTargetServer() then
