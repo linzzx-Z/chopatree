@@ -13,8 +13,8 @@ local Config = getgenv().TradeConfig or {}
 local RECEIVER_NAME = Config.Receiver or ""
 local PLACE_ID = Config.PlaceId or game.PlaceId
 local JOB_ID = Config.JobId or ""
-local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocholate" }
-local MAX_AMOUNT = Config.MaxAmount or 0 -- 0 = ambil max saldo yang dimiliki
+local AUTO_TRADE = Config.AutoTrade or {}
+local MAX_AMOUNT = Config.MaxAmount or 0
 local FINISH_ON_DONE = (Config.FinishOnDone ~= false)
 local FPS_CAP = Config.FpsCap or 5
 
@@ -23,6 +23,9 @@ if type(setfpscap) == "function" then
 end
 
 local function hasStat(name)
+	if #AUTO_TRADE == 0 then
+		return true
+	end
 	for _, item in ipairs(AUTO_TRADE) do
 		if string.lower(tostring(item)) == string.lower(name) then
 			return true
@@ -58,15 +61,14 @@ local teleportBusy = false
 TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, errorMessage)
 	if player == LocalPlayer then
 		teleportBusy = false
-		warn(string.format("[Sender] Gagal teleport (%s): %s | Coba lagi...", tostring(teleportResult), tostring(errorMessage)))
+		warn(string.format("[Sender] Gagal teleport (%s): %s", tostring(teleportResult), tostring(errorMessage)))
 	end
 end)
 
 local function ensureTargetServer()
-	if PLACE_ID and game.PlaceId ~= PLACE_ID then
+	if PLACE_ID and PLACE_ID > 0 and game.PlaceId ~= PLACE_ID then
 		if not teleportBusy then
 			teleportBusy = true
-			print("[Sender] Pindah ke PlaceId: " .. tostring(PLACE_ID))
 			pcall(function()
 				TeleportService:Teleport(PLACE_ID, LocalPlayer)
 			end)
@@ -80,9 +82,8 @@ local function ensureTargetServer()
 	if JOB_ID ~= "" and game.JobId ~= JOB_ID then
 		if not teleportBusy then
 			teleportBusy = true
-			print("[Sender] Mencoba join JobId: " .. tostring(JOB_ID))
 			pcall(function()
-				TeleportService:TeleportToPlaceInstance(PLACE_ID, JOB_ID, LocalPlayer)
+				TeleportService:TeleportToPlaceInstance(PLACE_ID > 0 and PLACE_ID or game.PlaceId, JOB_ID, LocalPlayer)
 			end)
 			task.delay(6, function()
 				teleportBusy = false
@@ -169,11 +170,15 @@ end
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
 local inTrade = false
+local stateOpened = false
 local done = false
 
 tradeRemote.OnClientEvent:Connect(function(action)
-	if action == "closed" then
+	if action == "state" then
+		stateOpened = true
+	elseif action == "closed" then
 		inTrade = false
+		stateOpened = false
 	end
 end)
 
@@ -197,9 +202,16 @@ while not done do
 	local receiverPlayer = Players:FindFirstChild(RECEIVER_NAME)
 	if receiverPlayer and not inTrade then
 		if walkToPlayer(receiverPlayer) then
+			stateOpened = false
 			triggerPrompt(receiverPlayer)
-			inTrade = true
 
+			-- Tunggu maksimal 1.5 detik sampai event "state" terbuka, atau lanjut jika sudah terbuka
+			local waitOpen = os.clock()
+			while not stateOpened and (os.clock() - waitOpen) < 1.5 do
+				task.wait(0.05)
+			end
+
+			inTrade = true
 			local payload = {
 				pets = {},
 				chocolate = chocVal,
@@ -210,6 +222,9 @@ while not done do
 
 			pcall(function()
 				tradeRemote:FireServer("offer", payload)
+			end)
+			task.wait(0.15)
+			pcall(function()
 				tradeRemote:FireServer("ready", true, {
 					chocolate = chocVal,
 					points = ptsVal
@@ -217,12 +232,12 @@ while not done do
 			end)
 
 			local startTick = os.clock()
-			while inTrade and (os.clock() - startTick) < 25 do
-				task.wait()
+			while inTrade and (os.clock() - startTick) < 10 do
+				task.wait(0.1)
 			end
 			inTrade = false
 		end
 	end
 
-	task.wait()
+	task.wait(0.1)
 end
