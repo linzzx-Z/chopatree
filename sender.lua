@@ -226,7 +226,7 @@ local done = false
 
 local function pushOfferAndReady()
 	local ptsVal = hasStat("TimePoints") and getAmount("TimePoints") or 0
-	local chocVal = hasStat("Chocholate") and getAmount("Chocholate") or 0
+	local chocVal = hasStat("Chocolate") and getAmount("Chocolate") or 0
 
 	if ptsVal <= 0 and chocVal <= 0 then
 		return
@@ -337,17 +337,16 @@ while not done do
 
 	if tradeJustClosed and not inTrade then
 		tradeJustClosed = false
-		task.wait(1.2) -- beri waktu attribute ter-update setelah trade tertutup
+		task.wait(1.2)
 
 		local remPts = hasStat("TimePoints") and getRawAmount("TimePoints") or 0
-		local remChoc = hasStat("Chocholate") and getRawAmount("Chocholate") or 0
+		local remChoc = hasStat("Chocolate") and getRawAmount("Chocolate") or 0
 
 		if remPts <= 0 and remChoc <= 0 then
 			done = true
-			finishAccount("sent TimePoints and Chocholate")
+			finishAccount("sent TimePoints and Chocolate")
 			break
 		else
-			-- Masih ada sisa item: reset flag agar siap trade lagi dengan Receiver
 			hadActiveTrade = false
 		end
 	end
