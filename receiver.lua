@@ -13,7 +13,7 @@ local Config = getgenv().ReceiverConfig or {}
 
 local WEBHOOK_URL = Config.Webhook or ""
 local AUTO_TRADE = Config.AutoTrade or {}
-local ALLOWED_SENDERS = Config.AllowedSenders or {} -- opsional: jika diisi, hanya targetkan player ini
+local ALLOWED_SENDERS = Config.AllowedSenders or {}
 local AUTO_ACCEPT = (Config.AutoAccept ~= false)
 local FPS_CAP = Config.FpsCap or 5
 
@@ -175,7 +175,7 @@ local function getHolding(attrName)
 	return tonumber(val) or 0
 end
 
-local function sendWebhook(titleLabel, amount, holding)
+local function sendWebhook(titleLabel, amount, holding, senderName)
 	if WEBHOOK_URL == "" or amount <= 0 or not requestFunc then
 		return
 	end
@@ -185,7 +185,8 @@ local function sendWebhook(titleLabel, amount, holding)
 			["title"] = "📥 TRADE RECEIVED: " .. titleLabel .. "!",
 			["color"] = 3066993,
 			["description"] = string.format(
-				"**Receiver:** `%s`\n**Received:** `%s (x%s)`\n**Now Holding:** `%s`",
+				"**Sender:** `%s`\n**Receiver:** `%s`\n**Received:** `%s (x%s)`\n**Now Holding:** `%s`",
+				senderName or "Unknown",
 				LocalPlayer.Name,
 				titleLabel,
 				tostring(amount),
@@ -324,12 +325,13 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 	elseif action == "closed" then
 		if activePartner then
 			local partnerPlayer = resolvePlayer(activePartner)
+			local senderName = partnerPlayer and partnerPlayer.Name or tostring(activePartner)
 			if not partnerPlayer or isTargetAllowed(partnerPlayer) then
 				if hasStat("TimePoints") and lastPoints > 0 then
-					sendWebhook("TimePoints", lastPoints, getHolding("TimePoints"))
+					sendWebhook("TimePoints", lastPoints, getHolding("TimePoints"), senderName)
 				end
 				if hasStat("Chocholate") and lastChocolate > 0 then
-					sendWebhook("Chocholate", lastChocolate, getHolding("Chocholate"))
+					sendWebhook("Chocholate", lastChocolate, getHolding("Chocholate"), senderName)
 				end
 			end
 		end
