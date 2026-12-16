@@ -1,25 +1,33 @@
 -- ═══════════════════════════════════════════════════
--- AUTO TRADE SENDER (STAY + AUTO ACCEPT + ONLY ACCEPT)
+-- AUTO TRADE SENDER (MAX 6 PLAYERS HOP + STAY + BRIDGE)
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local Config = getgenv().TradeConfig or {}
 
-local PLACE_ID = Config.PlaceId or game.PlaceId
-local JOB_ID = Config.JobId or ""
+local BRIDGE_URL = Config.BridgeUrl or ""
+local PLACE_ID = tonumber(Config.PlaceId) or game.PlaceId
 local ONLY_ACCEPT = Config.OnlyAccept or {}
-local AUTO_TRADE = Config.AutoTrade or {}
-local MAX_AMOUNT = Config.MaxAmount or 0
-local FINISH_ON_DONE = (Config.FinishOnDone ~= false)
-local FPS_CAP = Config.FpsCap or 5
+local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate" }
+local MAX_PLAYERS = tonumber(Config.MaxPlayers) or 6
+local SYNC_INTERVAL = tonumber(Config.SyncInterval) or 8
+local FPS_CAP = tonumber(Config.FpsCap) or 5
 
 if type(setfpscap) == "function" then
 	pcall(setfpscap, FPS_CAP)
 end
+
+local requestFunc = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
+local currentStatus = "Initializing"
+local teleportBusy = false
+local inTrade = false
+local offeredInSession = false
+local sentReadyInSession = false
 
 local function hasStat(name)
 	if #AUTO_TRADE == 0 then
@@ -33,18 +41,71 @@ local function hasStat(name)
 	return false
 end
 
-local function getRawAmount(attrName)
+local function getAttrNum(attrName)
 	local raw = LocalPlayer:GetAttribute(attrName)
 	local num = tonumber(raw) or 0
 	return math.max(0, num)
 end
 
-local function getAmount(attrName)
-	local num = getRawAmount(attrName)
-	if MAX_AMOUNT and MAX_AMOUNT > 0 then
-		return math.min(num, MAX_AMOUNT)
+local function setStatus(txt)
+	currentStatus = tostring(txt)
+end
+
+local function postBridge(extraStatus)
+	if BRIDGE_URL == "" or not requestFunc then
+		return
 	end
-	return num
+
+	local tp = getAttrNum("TimePoints")
+	local choc = getAttrNum("Chocolate")
+	local statusText = extraStatus or currentStatus
+
+	local payload = {
+		role = "sender",
+		username = LocalPlayer.Name,
+		userId = LocalPlayer.UserId,
+		placeId = game.PlaceId,
+		jobId = tostring(game.JobId),
+		timePoints = tp,
+		chocolate = choc,
+		playersCount = #Players:GetPlayers(),
+		maxPlayers = MAX_PLAYERS,
+		status = statusText,
+	}
+
+	pcall(function()
+		requestFunc({
+			Url = BRIDGE_URL,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = HttpService:JSONEncode(payload),
+		})
+	end)
+end
+
+TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, errorMessage)
+	if player == LocalPlayer then
+		teleportBusy = false
+		setStatus("Hop failed: " .. tostring(teleportResult))
+		warn("[Sender] Teleport gagal:", tostring(teleportResult), tostring(errorMessage))
+	end
+end)
+
+local function hopServer(reason)
+	if teleportBusy then
+		return
+	end
+	teleportBusy = true
+	setStatus("Hopping (" .. tostring(reason) .. ")")
+	postBridge()
+
+	pcall(function()
+		TeleportService:Teleport(PLACE_ID, LocalPlayer)
+	end)
+
+	task.delay(8, function()
+		teleportBusy = false
+	end)
 end
 
 local function resolvePlayer(ref)
@@ -76,59 +137,6 @@ local function isOnlyAcceptAllowed(ref)
 		end
 	end
 	return false
-end
-
-local finishCalled = false
-local function finishAccount(reason)
-	if not FINISH_ON_DONE or finishCalled then
-		return
-	end
-	finishCalled = true
-	local ws = rawget(getgenv(), "WService") or rawget(getgenv(), "wservice") or rawget(_G, "WService") or rawget(_G, "wservice")
-	if ws and type(ws.finish) == "function" then
-		pcall(function()
-			ws.finish(tostring(reason or "auto trade done"))
-		end)
-	end
-end
-
-local teleportBusy = false
-
-TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, errorMessage)
-	if player == LocalPlayer then
-		teleportBusy = false
-		warn(string.format("[Sender] Gagal teleport (%s): %s", tostring(teleportResult), tostring(errorMessage)))
-	end
-end)
-
-local function ensureTargetServer()
-	if PLACE_ID and PLACE_ID > 0 and game.PlaceId ~= PLACE_ID then
-		if not teleportBusy then
-			teleportBusy = true
-			pcall(function()
-				TeleportService:Teleport(PLACE_ID, LocalPlayer)
-			end)
-			task.delay(6, function()
-				teleportBusy = false
-			end)
-		end
-		return false
-	end
-
-	if JOB_ID ~= "" and game.JobId ~= JOB_ID then
-		if not teleportBusy then
-			teleportBusy = true
-			pcall(function()
-				TeleportService:TeleportToPlaceInstance(PLACE_ID > 0 and PLACE_ID or game.PlaceId, JOB_ID, LocalPlayer)
-			end)
-			task.delay(6, function()
-				teleportBusy = false
-			end)
-		end
-		return false
-	end
-
-	return true
 end
 
 local function clickButtonAllSignals(btn)
@@ -217,16 +225,9 @@ end
 
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
-local inTrade = false
-local hadActiveTrade = false
-local tradeJustClosed = false
-local offeredInSession = false
-local sentReadyInSession = false
-local done = false
-
 local function pushOfferAndReady()
-	local ptsVal = hasStat("TimePoints") and getAmount("TimePoints") or 0
-	local chocVal = hasStat("Chocolate") and getAmount("Chocolate") or 0
+	local ptsVal = hasStat("TimePoints") and getAttrNum("TimePoints") or 0
+	local chocVal = hasStat("Chocolate") and getAttrNum("Chocolate") or 0
 
 	if ptsVal <= 0 and chocVal <= 0 then
 		return
@@ -237,7 +238,7 @@ local function pushOfferAndReady()
 		chocolate = chocVal,
 		fruits = {},
 		points = ptsVal,
-		eggs = {}
+		eggs = {},
 	}
 
 	if not offeredInSession then
@@ -254,7 +255,7 @@ local function pushOfferAndReady()
 		pcall(function()
 			tradeRemote:FireServer("ready", true, {
 				chocolate = chocVal,
-				points = ptsVal
+				points = ptsVal,
 			})
 		end)
 	end
@@ -268,9 +269,9 @@ pGui.DescendantAdded:Connect(function(desc)
 end)
 
 task.spawn(function()
-	while not done do
+	while true do
 		scanAndHandlePopup()
-		task.wait(0.2)
+		task.wait(0.25)
 	end
 end)
 
@@ -284,17 +285,18 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 			return
 		end
 		inTrade = true
-		hadActiveTrade = true
-		tradeJustClosed = false
+		setStatus("Trading")
+		postBridge("Trading")
 		pushOfferAndReady()
 		return
 	elseif action == "closed" then
 		inTrade = false
 		offeredInSession = false
 		sentReadyInSession = false
-		if hadActiveTrade then
-			tradeJustClosed = true
-		end
+		setStatus("Idle / Waiting")
+		task.delay(0.6, function()
+			postBridge()
+		end)
 		return
 	end
 
@@ -327,29 +329,31 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 	end)
 end)
 
-print("[Sender] Aktif (Diam + OnlyAccept + Safe Finish)")
-
-while not done do
-	if not ensureTargetServer() then
-		task.wait(2)
-		continue
+-- Cek batas player saat masuk dan saat player baru join
+local function checkPlayerCap()
+	if #Players:GetPlayers() > MAX_PLAYERS then
+		hopServer("Players > " .. tostring(MAX_PLAYERS))
+		return true
 	end
-
-	if tradeJustClosed and not inTrade then
-		tradeJustClosed = false
-		task.wait(1.2)
-
-		local remPts = hasStat("TimePoints") and getRawAmount("TimePoints") or 0
-		local remChoc = hasStat("Chocolate") and getRawAmount("Chocolate") or 0
-
-		if remPts <= 0 and remChoc <= 0 then
-			done = true
-			finishAccount("sent TimePoints and Chocolate")
-			break
-		else
-			hadActiveTrade = false
-		end
-	end
-
-	task.wait(0.25)
+	return false
 end
+
+Players.PlayerAdded:Connect(function()
+	task.wait(0.5)
+	checkPlayerCap()
+end)
+
+if not checkPlayerCap() then
+	setStatus("Idle / Waiting")
+	postBridge()
+end
+
+task.spawn(function()
+	while true do
+		task.wait(SYNC_INTERVAL)
+		if not checkPlayerCap() and not inTrade then
+			setStatus(getAttrNum("TimePoints") > 100 and "Ready (>100 TP)" or "Farming / Waiting")
+		end
+		postBridge()
+	end
+end)
