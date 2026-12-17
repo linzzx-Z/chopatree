@@ -29,7 +29,6 @@ local queueTeleport = (type(queue_on_teleport) == "function" and queue_on_telepo
 	or (syn and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
 	or (fluxus and type(fluxus.queue_on_teleport) == "function" and fluxus.queue_on_teleport)
 
--- Pasang queue_on_teleport agar otomatis lanjut setelah pindah JobId
 if queueTeleport and BRIDGE_URL ~= "" then
 	local bootstrap = string.format([[
 getgenv().ReceiverConfig = {
@@ -65,6 +64,33 @@ local lastPoints = 0
 local lastChocolate = 0
 local sentReady = false
 local teleportBusy = false
+local attemptedJobs = {}
+
+local function isValidJobId(jid)
+	if type(jid) ~= "string" then
+		return false
+	end
+	local clean = jid:gsub("%s+", "")
+	return #clean >= 10
+end
+
+local function isJobOnCooldown(jid)
+	local exp = attemptedJobs[tostring(jid or "")]
+	if not exp then
+		return false
+	end
+	if os.clock() >= exp then
+		attemptedJobs[tostring(jid or "")] = nil
+		return false
+	end
+	return true
+end
+
+local function markJobAttempted(jid, seconds)
+	if isValidJobId(jid) then
+		attemptedJobs[tostring(jid)] = os.clock() + (seconds or 20)
+	end
+end
 
 local function hasStat(name)
 	if #AUTO_TRADE == 0 then
@@ -204,23 +230,30 @@ local function fetchEligibleSenders()
 		})
 	end)
 
-	if not ok or not res or not res.Body then
+	if not ok or not res or type(res.Body) ~= "string" or res.Body == "" then
+		return {}
+	end
+
+	local trimmed = res.Body:match("^%s*(.-)%s*$") or ""
+	if trimmed:sub(1, 1) == "<" then
+		warn("[Receiver] Respons bukan JSON (HTML terdeteksi)")
 		return {}
 	end
 
 	local decodedOk, data = pcall(function()
-		return HttpService:JSONDecode(res.Body)
+		return HttpService:JSONDecode(trimmed)
 	end)
 
-	if not decodedOk or type(data) ~= "table" or type(data.eligibleSenders) ~= "table" then
+	if not decodedOk or type(data) ~= "table" or data.ok ~= true or type(data.eligibleSenders) ~= "table" then
 		return {}
 	end
 
 	local filtered = {}
 	for _, entry in ipairs(data.eligibleSenders) do
-		if type(entry) == "table" and entry.jobId and entry.jobId ~= "" then
+		if type(entry) == "table" and isValidJobId(entry.jobId) then
 			local uname = tostring(entry.username or "")
-			if isTargetAllowed(uname) then
+			local tp = tonumber(entry.timePoints) or 0
+			if uname ~= "" and tp > MIN_POINTS and isTargetAllowed(uname) then
 				table.insert(filtered, entry)
 			end
 		end
@@ -408,23 +441,25 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 end)
 
 local function joinSenderJob(senderEntry)
+	local myJobId = tostring(game.JobId or "")
 	local targetPlaceId = tonumber(senderEntry.placeId) or game.PlaceId
 	local targetJobId = tostring(senderEntry.jobId or "")
 	local senderName = tostring(senderEntry.username or "Sender")
 
-	if targetJobId == "" then
+	if not isValidJobId(myJobId) or not isValidJobId(targetJobId) then
 		return false
 	end
 
-	if tostring(game.JobId) == targetJobId then
+	if myJobId == targetJobId then
 		return true
 	end
 
-	if teleportBusy then
+	if isJobOnCooldown(targetJobId) or teleportBusy then
 		return false
 	end
 
 	teleportBusy = true
+	markJobAttempted(targetJobId, 20)
 	postReceiverStatus("Joining JobId (" .. tostring(senderEntry.timePoints or 0) .. " TP)", senderName)
 
 	local ok = pcall(function()
@@ -442,6 +477,7 @@ postReceiverStatus("Auto-started", "")
 
 while true do
 	if not inTrade and not teleportBusy then
+		local myJobId = tostring(game.JobId or "")
 		local candidates = fetchEligibleSenders()
 
 		if #candidates == 0 then
@@ -451,34 +487,35 @@ while true do
 			for _, entry in ipairs(candidates) do
 				local senderName = tostring(entry.username or "")
 				local targetJobId = tostring(entry.jobId or "")
+				local targetPlr = Players:FindFirstChild(senderName)
 
-				if tostring(game.JobId) ~= targetJobId then
-					joinSenderJob(entry)
+				if targetPlr and targetPlr.Parent then
+					postReceiverStatus("Walking to sender (" .. tostring(entry.timePoints or 0) .. " TP)", senderName)
+					if walkToPlayer(targetPlr) and not inTrade then
+						postReceiverStatus("Sending trade request", senderName)
+						sendTradeRequestTo(targetPlr)
+
+						local waitStart = os.clock()
+						while not inTrade and (os.clock() - waitStart) < 3 do
+							task.wait(0.1)
+						end
+
+						local tradeStart = os.clock()
+						while inTrade and (os.clock() - tradeStart) < 20 do
+							task.wait(0.1)
+						end
+
+						if inTrade and (os.clock() - tradeStart) >= 20 then
+							inTrade = false
+							sentReady = false
+						end
+					end
 					acted = true
 					break
-				else
-					local targetPlr = Players:FindFirstChild(senderName)
-					if targetPlr and targetPlr.Parent then
-						postReceiverStatus("Walking to sender (" .. tostring(entry.timePoints or 0) .. " TP)", senderName)
-						if walkToPlayer(targetPlr) and not inTrade then
-							postReceiverStatus("Sending trade request", senderName)
-							sendTradeRequestTo(targetPlr)
+				end
 
-							local waitStart = os.clock()
-							while not inTrade and (os.clock() - waitStart) < 3 do
-								task.wait(0.1)
-							end
-
-							local tradeStart = os.clock()
-							while inTrade and (os.clock() - tradeStart) < 20 do
-								task.wait(0.1)
-							end
-
-							if inTrade and (os.clock() - tradeStart) >= 20 then
-								inTrade = false
-								sentReady = false
-							end
-						end
+				if isValidJobId(myJobId) and myJobId ~= targetJobId and not isJobOnCooldown(targetJobId) then
+					if joinSenderJob(entry) then
 						acted = true
 						break
 					end
@@ -486,7 +523,7 @@ while true do
 			end
 
 			if not acted then
-				postReceiverStatus("Waiting sender in server", candidates[1] and tostring(candidates[1].username) or "")
+				postReceiverStatus("Waiting valid sender in server", candidates[1] and tostring(candidates[1].username) or "")
 			end
 		end
 	end
