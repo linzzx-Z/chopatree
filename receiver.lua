@@ -1,5 +1,5 @@
 -- ═══════════════════════════════════════════════════
--- AUTO TRADE RECEIVER (AUTO START + ANTI SPAM HOP)
+-- AUTO TRADE RECEIVER (ONLY JOIN SENDER JOBID)
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -19,11 +19,18 @@ local ALLOWED_SENDERS = Config.AllowedSenders or {}
 local AUTO_ACCEPT = (Config.AutoAccept ~= false)
 local POLL_INTERVAL = tonumber(Config.PollInterval) or 5
 local FPS_CAP = tonumber(Config.FpsCap) or 30
-local HOP_COOLDOWN = tonumber(Config.HopCooldown) or 25
+local HOP_COOLDOWN = tonumber(Config.HopCooldown) or 35
 
 if type(setfpscap) == "function" then
 	pcall(setfpscap, FPS_CAP)
 end
+
+-- Simpan state lintas teleport di getgenv() agar tidak reset saat queue_on_teleport jalan
+getgenv()._ReceiverRuntime = getgenv()._ReceiverRuntime or {
+	attemptedJobs = {},
+	lastTeleportUnix = 0,
+}
+local Runtime = getgenv()._ReceiverRuntime
 
 local requestFunc = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
 local queueTeleport = (type(queue_on_teleport) == "function" and queue_on_teleport)
@@ -67,8 +74,10 @@ local lastPoints = 0
 local lastChocolate = 0
 local sentReady = false
 local teleportBusy = false
-local lastHopClock = 0
-local attemptedJobs = {}
+
+local function nowUnix()
+	return os.time()
+end
 
 local function isValidJobId(jid)
 	if type(jid) ~= "string" then
@@ -79,12 +88,13 @@ local function isValidJobId(jid)
 end
 
 local function isJobOnCooldown(jid)
-	local exp = attemptedJobs[tostring(jid or "")]
+	local key = tostring(jid or "")
+	local exp = Runtime.attemptedJobs[key]
 	if not exp then
 		return false
 	end
-	if os.clock() >= exp then
-		attemptedJobs[tostring(jid or "")] = nil
+	if nowUnix() >= exp then
+		Runtime.attemptedJobs[key] = nil
 		return false
 	end
 	return true
@@ -92,7 +102,7 @@ end
 
 local function markJobAttempted(jid, seconds)
 	if isValidJobId(jid) then
-		attemptedJobs[tostring(jid)] = os.clock() + (seconds or HOP_COOLDOWN)
+		Runtime.attemptedJobs[tostring(jid)] = nowUnix() + (seconds or HOP_COOLDOWN)
 	end
 end
 
@@ -440,7 +450,7 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 	if player == LocalPlayer then
 		teleportBusy = false
 		warn("[Receiver] Teleport ke JobId gagal:", tostring(teleportResult), tostring(errorMessage))
-		postReceiverStatus("Teleport failed, retrying", "")
+		postReceiverStatus("Teleport failed, staying put", "")
 	end
 end)
 
@@ -454,16 +464,21 @@ local function joinSenderJob(senderEntry)
 		return false
 	end
 
+	-- Hanya join jika JobId berbeda dengan server saat ini
 	if myJobId == targetJobId then
-		return true
+		return false
 	end
 
-	if (os.clock() - lastHopClock) < HOP_COOLDOWN or isJobOnCooldown(targetJobId) or teleportBusy then
+	if (nowUnix() - (Runtime.lastTeleportUnix or 0)) < HOP_COOLDOWN then
+		return false
+	end
+
+	if isJobOnCooldown(targetJobId) or teleportBusy then
 		return false
 	end
 
 	teleportBusy = true
-	lastHopClock = os.clock()
+	Runtime.lastTeleportUnix = nowUnix()
 	markJobAttempted(targetJobId, HOP_COOLDOWN)
 	postReceiverStatus("Joining JobId (" .. tostring(senderEntry.timePoints or 0) .. " TP)", senderName)
 
@@ -488,7 +503,7 @@ while true do
 		if #candidates == 0 then
 			postReceiverStatus("Idle (No sender > " .. tostring(MIN_POINTS) .. " TP)", "")
 		else
-			-- 1. Prioritaskan Sender yang SUDAH ada di server ini agar tidak hop sembarangan
+			-- 1. Jika Sender target ada di server ini, fokus trade di server ini saja (jangan hop)
 			local localSender = nil
 			local localEntry = nil
 			for _, entry in ipairs(candidates) do
@@ -524,23 +539,23 @@ while true do
 					end
 				end
 			else
-				-- 2. Jika belum ada Sender target di server ini, cek cooldown hop sebelum pindah JobId
-				if (os.clock() - lastHopClock) >= HOP_COOLDOWN and isValidJobId(myJobId) then
-					local hopped = false
+				-- 2. Jika belum ada Sender target di server ini, join ke JobId Sender yang valid
+				if (nowUnix() - (Runtime.lastTeleportUnix or 0)) >= HOP_COOLDOWN and isValidJobId(myJobId) then
+					local joined = false
 					for _, entry in ipairs(candidates) do
 						local targetJobId = tostring(entry.jobId or "")
 						if myJobId ~= targetJobId and not isJobOnCooldown(targetJobId) then
 							if joinSenderJob(entry) then
-								hopped = true
+								joined = true
 								break
 							end
 						end
 					end
-					if not hopped then
-						postReceiverStatus("Waiting hop cooldown / valid JobId", candidates[1] and tostring(candidates[1].username) or "")
+					if not joined then
+						postReceiverStatus("Waiting sender JobId / cooldown", candidates[1] and tostring(candidates[1].username) or "")
 					end
 				else
-					postReceiverStatus("Staying in server (hop cooldown)", candidates[1] and tostring(candidates[1].username) or "")
+					postReceiverStatus("Staying in server (cooldown)", candidates[1] and tostring(candidates[1].username) or "")
 				end
 			end
 		end
