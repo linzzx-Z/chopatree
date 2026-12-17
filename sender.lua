@@ -1,5 +1,5 @@
 -- ═══════════════════════════════════════════════════
--- AUTO TRADE SENDER (MAX 6 PLAYERS HOP + STAY + BRIDGE)
+-- AUTO TRADE SENDER (RESERVED SLOT + STAY FOR RECEIVER + BRIDGE)
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -15,6 +15,8 @@ local PLACE_ID = tonumber(Config.PlaceId) or game.PlaceId
 local ONLY_ACCEPT = Config.OnlyAccept or {}
 local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate" }
 local MAX_PLAYERS = tonumber(Config.MaxPlayers) or 6
+local RESERVED_SLOTS = tonumber(Config.ReservedSlots) or 1
+local HOP_CONFIRM_DELAY = tonumber(Config.HopConfirmDelay) or 2.5
 local SYNC_INTERVAL = tonumber(Config.SyncInterval) or 8
 local FPS_CAP = tonumber(Config.FpsCap) or 5
 
@@ -28,6 +30,7 @@ local teleportBusy = false
 local inTrade = false
 local offeredInSession = false
 local sentReadyInSession = false
+local overLimitSince = nil
 
 local function hasStat(name)
 	if #AUTO_TRADE == 0 then
@@ -139,6 +142,66 @@ local function isOnlyAcceptAllowed(ref)
 	return false
 end
 
+local function isReceiverPlayer(plr)
+	if not plr or plr == LocalPlayer then
+		return false
+	end
+	if type(ONLY_ACCEPT) == "table" and #ONLY_ACCEPT > 0 then
+		for _, allowed in ipairs(ONLY_ACCEPT) do
+			local s = tostring(allowed)
+			if tonumber(s) == plr.UserId or string.lower(s) == string.lower(plr.Name) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function hasReceiverInServer()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if isReceiverPlayer(plr) then
+			return true
+		end
+	end
+	return false
+end
+
+local function checkPlayerCap()
+	-- 1. Sedang trade atau ada Receiver di server = JANGAN HOP
+	if inTrade or hasReceiverInServer() then
+		overLimitSince = nil
+		return false
+	end
+
+	-- 2. Sisakan slot kosong untuk Receiver (contoh: MaxPlayers 6 - ReservedSlots 1 = batas aman 5)
+	local safeLimit = math.max(1, MAX_PLAYERS - RESERVED_SLOTS)
+	local allCount = #Players:GetPlayers()
+
+	if allCount <= safeLimit then
+		overLimitSince = nil
+		return false
+	end
+
+	-- 3. Jeda konfirmasi cepat agar segera cari server yang pas
+	if not overLimitSince then
+		overLimitSince = os.clock()
+		task.delay(HOP_CONFIRM_DELAY + 0.1, function()
+			if not teleportBusy then
+				checkPlayerCap()
+			end
+		end)
+		return false
+	end
+
+	if (os.clock() - overLimitSince) >= HOP_CONFIRM_DELAY then
+		overLimitSince = nil
+		hopServer("Players > " .. tostring(safeLimit) .. " (reserve slot)")
+		return true
+	end
+
+	return false
+end
+
 local function clickButtonAllSignals(btn)
 	if type(getconnections) ~= "function" then
 		return
@@ -169,191 +232,4 @@ end
 
 local function scanAndHandlePopup()
 	local pGui = LocalPlayer:FindFirstChild("PlayerGui")
-	if not pGui then return false end
-
-	local hasTradePrompt = false
-	local promptAllowed = true
-
-	for _, obj in ipairs(pGui:GetDescendants()) do
-		if obj:IsA("TextLabel") and isTrulyVisible(obj) then
-			local low = string.lower(obj.Text)
-			if string.find(low, "wants to trade", 1, true) then
-				hasTradePrompt = true
-				if #ONLY_ACCEPT > 0 then
-					promptAllowed = false
-					for _, entry in ipairs(ONLY_ACCEPT) do
-						local s = string.lower(tostring(entry))
-						local plr = tonumber(entry) and Players:GetPlayerByUserId(tonumber(entry)) or Players:FindFirstChild(tostring(entry))
-						local targetName = plr and string.lower(plr.Name) or s
-						if targetName ~= "" and string.find(low, targetName, 1, true) then
-							promptAllowed = true
-							break
-						end
-					end
-				end
-				break
-			end
-		end
-	end
-
-	for _, obj in ipairs(pGui:GetDescendants()) do
-		if (obj:IsA("TextButton") or obj:IsA("ImageButton")) and isTrulyVisible(obj) then
-			local labelText = obj:IsA("TextButton") and obj.Text or ""
-			if labelText == "" then
-				local subLbl = obj:FindFirstChildWhichIsA("TextLabel")
-				if subLbl then labelText = subLbl.Text end
-			end
-			local combined = string.lower(obj.Name .. " " .. labelText)
-
-			if promptAllowed then
-				if string.find(combined, "accept", 1, true) and not string.find(combined, "decline", 1, true) then
-					if hasTradePrompt or string.lower(labelText) == "accept" then
-						clickButtonAllSignals(obj)
-						return true
-					end
-				end
-			else
-				if string.find(combined, "decline", 1, true) or string.lower(labelText) == "decline" then
-					clickButtonAllSignals(obj)
-					return true
-				end
-			end
-		end
-	end
-	return false
-end
-
-local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
-
-local function pushOfferAndReady()
-	local ptsVal = hasStat("TimePoints") and getAttrNum("TimePoints") or 0
-	local chocVal = hasStat("Chocolate") and getAttrNum("Chocolate") or 0
-
-	if ptsVal <= 0 and chocVal <= 0 then
-		return
-	end
-
-	local payload = {
-		pets = {},
-		chocolate = chocVal,
-		fruits = {},
-		points = ptsVal,
-		eggs = {},
-	}
-
-	if not offeredInSession then
-		offeredInSession = true
-		pcall(function()
-			tradeRemote:FireServer("offer", payload)
-		end)
-	end
-
-	task.wait(0.1)
-
-	if not sentReadyInSession then
-		sentReadyInSession = true
-		pcall(function()
-			tradeRemote:FireServer("ready", true, {
-				chocolate = chocVal,
-				points = ptsVal,
-			})
-		end)
-	end
-end
-
-local pGui = LocalPlayer:WaitForChild("PlayerGui")
-pGui.DescendantAdded:Connect(function(desc)
-	if desc:IsA("GuiObject") then
-		task.defer(scanAndHandlePopup)
-	end
-end)
-
-task.spawn(function()
-	while true do
-		scanAndHandlePopup()
-		task.wait(0.25)
-	end
-end)
-
-tradeRemote.OnClientEvent:Connect(function(action, data)
-	if action == "state" and type(data) == "table" then
-		local partnerId = data.partner
-		if partnerId and not isOnlyAcceptAllowed(partnerId) then
-			pcall(function()
-				tradeRemote:FireServer("cancel")
-			end)
-			return
-		end
-		inTrade = true
-		setStatus("Trading")
-		postBridge("Trading")
-		pushOfferAndReady()
-		return
-	elseif action == "closed" then
-		inTrade = false
-		offeredInSession = false
-		sentReadyInSession = false
-		setStatus("Idle / Waiting")
-		task.delay(0.6, function()
-			postBridge()
-		end)
-		return
-	end
-
-	local inviterRef = (type(data) == "table" and (data.sender or data.from or data.partner or data.userId or data.player)) or data or action
-	local inviterPlayer = resolvePlayer(inviterRef)
-
-	if inviterRef and not isOnlyAcceptAllowed(inviterRef) then
-		scanAndHandlePopup()
-		pcall(function()
-			if inviterPlayer then
-				tradeRemote:FireServer("decline", inviterPlayer)
-				tradeRemote:FireServer("decline", inviterPlayer.UserId)
-			end
-			tradeRemote:FireServer("decline")
-			tradeRemote:FireServer("cancel")
-		end)
-		return
-	end
-
-	scanAndHandlePopup()
-	pcall(function()
-		if inviterPlayer then
-			tradeRemote:FireServer("accept", inviterPlayer)
-			tradeRemote:FireServer("accept", inviterPlayer.UserId)
-		end
-		if data ~= nil then
-			tradeRemote:FireServer("accept", data)
-		end
-		tradeRemote:FireServer("accept")
-	end)
-end)
-
--- Cek batas player saat masuk dan saat player baru join
-local function checkPlayerCap()
-	if #Players:GetPlayers() > MAX_PLAYERS then
-		hopServer("Players > " .. tostring(MAX_PLAYERS))
-		return true
-	end
-	return false
-end
-
-Players.PlayerAdded:Connect(function()
-	task.wait(0.5)
-	checkPlayerCap()
-end)
-
-if not checkPlayerCap() then
-	setStatus("Idle / Waiting")
-	postBridge()
-end
-
-task.spawn(function()
-	while true do
-		task.wait(SYNC_INTERVAL)
-		if not checkPlayerCap() and not inTrade then
-			setStatus(getAttrNum("TimePoints") > 100 and "Ready (>100 TP)" or "Farming / Waiting")
-		end
-		postBridge()
-	end
-end)
+	
