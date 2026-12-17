@@ -1,5 +1,5 @@
 -- ═══════════════════════════════════════════════════
--- AUTO TRADE RECEIVER (AUTO START + JOBID HOP + WEBHOOK)
+-- AUTO TRADE RECEIVER (AUTO START + ANTI SPAM HOP)
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -19,6 +19,7 @@ local ALLOWED_SENDERS = Config.AllowedSenders or {}
 local AUTO_ACCEPT = (Config.AutoAccept ~= false)
 local POLL_INTERVAL = tonumber(Config.PollInterval) or 5
 local FPS_CAP = tonumber(Config.FpsCap) or 30
+local HOP_COOLDOWN = tonumber(Config.HopCooldown) or 25
 
 if type(setfpscap) == "function" then
 	pcall(setfpscap, FPS_CAP)
@@ -40,6 +41,7 @@ getgenv().ReceiverConfig = {
 	AutoAccept = %s,
 	PollInterval = %d,
 	FpsCap = %d,
+	HopCooldown = %d,
 }
 loadstring(game:HttpGet("https://raw.githubusercontent.com/linzzx-Z/chopatree/refs/heads/main/receiver.lua"))()
 ]],
@@ -50,7 +52,8 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/linzzx-Z/chopatree/re
 		HttpService:JSONEncode(ALLOWED_SENDERS),
 		tostring(AUTO_ACCEPT),
 		POLL_INTERVAL,
-		FPS_CAP
+		FPS_CAP,
+		HOP_COOLDOWN
 	)
 	pcall(queueTeleport, bootstrap)
 end
@@ -64,6 +67,7 @@ local lastPoints = 0
 local lastChocolate = 0
 local sentReady = false
 local teleportBusy = false
+local lastHopClock = 0
 local attemptedJobs = {}
 
 local function isValidJobId(jid)
@@ -88,7 +92,7 @@ end
 
 local function markJobAttempted(jid, seconds)
 	if isValidJobId(jid) then
-		attemptedJobs[tostring(jid)] = os.clock() + (seconds or 20)
+		attemptedJobs[tostring(jid)] = os.clock() + (seconds or HOP_COOLDOWN)
 	end
 end
 
@@ -454,19 +458,20 @@ local function joinSenderJob(senderEntry)
 		return true
 	end
 
-	if isJobOnCooldown(targetJobId) or teleportBusy then
+	if (os.clock() - lastHopClock) < HOP_COOLDOWN or isJobOnCooldown(targetJobId) or teleportBusy then
 		return false
 	end
 
 	teleportBusy = true
-	markJobAttempted(targetJobId, 20)
+	lastHopClock = os.clock()
+	markJobAttempted(targetJobId, HOP_COOLDOWN)
 	postReceiverStatus("Joining JobId (" .. tostring(senderEntry.timePoints or 0) .. " TP)", senderName)
 
 	local ok = pcall(function()
 		TeleportService:TeleportToPlaceInstance(targetPlaceId, targetJobId, LocalPlayer)
 	end)
 
-	task.delay(8, function()
+	task.delay(10, function()
 		teleportBusy = false
 	end)
 
@@ -483,47 +488,60 @@ while true do
 		if #candidates == 0 then
 			postReceiverStatus("Idle (No sender > " .. tostring(MIN_POINTS) .. " TP)", "")
 		else
-			local acted = false
+			-- 1. Prioritaskan Sender yang SUDAH ada di server ini agar tidak hop sembarangan
+			local localSender = nil
+			local localEntry = nil
 			for _, entry in ipairs(candidates) do
 				local senderName = tostring(entry.username or "")
-				local targetJobId = tostring(entry.jobId or "")
-				local targetPlr = Players:FindFirstChild(senderName)
-
-				if targetPlr and targetPlr.Parent then
-					postReceiverStatus("Walking to sender (" .. tostring(entry.timePoints or 0) .. " TP)", senderName)
-					if walkToPlayer(targetPlr) and not inTrade then
-						postReceiverStatus("Sending trade request", senderName)
-						sendTradeRequestTo(targetPlr)
-
-						local waitStart = os.clock()
-						while not inTrade and (os.clock() - waitStart) < 3 do
-							task.wait(0.1)
-						end
-
-						local tradeStart = os.clock()
-						while inTrade and (os.clock() - tradeStart) < 20 do
-							task.wait(0.1)
-						end
-
-						if inTrade and (os.clock() - tradeStart) >= 20 then
-							inTrade = false
-							sentReady = false
-						end
-					end
-					acted = true
+				local plr = Players:FindFirstChild(senderName)
+				if plr and plr.Parent and isTargetAllowed(plr) then
+					localSender = plr
+					localEntry = entry
 					break
-				end
-
-				if isValidJobId(myJobId) and myJobId ~= targetJobId and not isJobOnCooldown(targetJobId) then
-					if joinSenderJob(entry) then
-						acted = true
-						break
-					end
 				end
 			end
 
-			if not acted then
-				postReceiverStatus("Waiting valid sender in server", candidates[1] and tostring(candidates[1].username) or "")
+			if localSender and localEntry then
+				local senderName = tostring(localEntry.username or "")
+				postReceiverStatus("Walking to sender (" .. tostring(localEntry.timePoints or 0) .. " TP)", senderName)
+				if walkToPlayer(localSender) and not inTrade then
+					postReceiverStatus("Sending trade request", senderName)
+					sendTradeRequestTo(localSender)
+
+					local waitStart = os.clock()
+					while not inTrade and (os.clock() - waitStart) < 3 do
+						task.wait(0.1)
+					end
+
+					local tradeStart = os.clock()
+					while inTrade and (os.clock() - tradeStart) < 20 do
+						task.wait(0.1)
+					end
+
+					if inTrade and (os.clock() - tradeStart) >= 20 then
+						inTrade = false
+						sentReady = false
+					end
+				end
+			else
+				-- 2. Jika belum ada Sender target di server ini, cek cooldown hop sebelum pindah JobId
+				if (os.clock() - lastHopClock) >= HOP_COOLDOWN and isValidJobId(myJobId) then
+					local hopped = false
+					for _, entry in ipairs(candidates) do
+						local targetJobId = tostring(entry.jobId or "")
+						if myJobId ~= targetJobId and not isJobOnCooldown(targetJobId) then
+							if joinSenderJob(entry) then
+								hopped = true
+								break
+							end
+						end
+					end
+					if not hopped then
+						postReceiverStatus("Waiting hop cooldown / valid JobId", candidates[1] and tostring(candidates[1].username) or "")
+					end
+				else
+					postReceiverStatus("Staying in server (hop cooldown)", candidates[1] and tostring(candidates[1].username) or "")
+				end
 			end
 		end
 	end
