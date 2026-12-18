@@ -1,6 +1,6 @@
 -- ═══════════════════════════════════════════════════
 -- AUTO TRADE SENDER (MAX 6 PLAYERS + BRIDGE + WSERVICE)
--- FRUITS & PETS BY MUTATION | STRICT FINISH TRIGGER
+-- FRUITS & PETS BY MUTATION | ANTI-HOP | STRICT FINISH
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -17,6 +17,8 @@ local ONLY_ACCEPT = Config.OnlyAccept or {}
 local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate", "Fruits", "Pets" }
 local MUTATION_FILTER = Config.MutationFilter or { "Astral", "Divine", "Glitch" }
 local MAX_PLAYERS = tonumber(Config.MaxPlayers) or 6
+local RESERVED_SLOTS = tonumber(Config.ReservedSlots) or 1
+local HOP_CONFIRM_DELAY = tonumber(Config.HopConfirmDelay) or 3
 local SYNC_INTERVAL = tonumber(Config.SyncInterval) or 8
 local FPS_CAP = tonumber(Config.FpsCap) or 5
 
@@ -31,6 +33,7 @@ local inTrade = false
 local offeredInSession = false
 local sentReadyInSession = false
 local finishedCalled = false
+local overLimitSince = nil
 
 -- Snapshot saldo saat masuk sesi trade untuk deteksi ketat
 local preTradeTP = nil
@@ -165,6 +168,15 @@ local function isOnlyAcceptAllowed(ref)
 	for _, entry in ipairs(ONLY_ACCEPT) do
 		local s = tostring(entry)
 		if (pId and tonumber(s) == pId) or (pName ~= "" and string.lower(s) == pName) then
+			return true
+		end
+	end
+	return false
+end
+
+local function hasReceiverInServer()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and isOnlyAcceptAllowed(plr) then
 			return true
 		end
 	end
@@ -427,6 +439,7 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 			return
 		end
 		inTrade = true
+		overLimitSince = nil
 		setStatus("Trading")
 		postBridge("Trading")
 		wTrack({ Status = "Trading" })
@@ -484,19 +497,43 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 	end)
 end)
 
--- Cek batas player saat masuk dan saat player baru join
+-- Cek batas player saat masuk dan saat player baru join (anti-hop saat Receiver ada)
 local function checkPlayerCap()
-	if inTrade or finishedCalled then
+	if inTrade or finishedCalled or hasReceiverInServer() then
+		overLimitSince = nil
 		return false
 	end
-	if #Players:GetPlayers() > MAX_PLAYERS then
-		hopServer("Players > " .. tostring(MAX_PLAYERS))
+
+	local safeLimit = math.max(1, MAX_PLAYERS - RESERVED_SLOTS)
+	if #Players:GetPlayers() <= safeLimit then
+		overLimitSince = nil
+		return false
+	end
+
+	if not overLimitSince then
+		overLimitSince = os.clock()
+		task.delay(HOP_CONFIRM_DELAY + 0.1, function()
+			if not teleportBusy then
+				checkPlayerCap()
+			end
+		end)
+		return false
+	end
+
+	if (os.clock() - overLimitSince) >= HOP_CONFIRM_DELAY then
+		overLimitSince = nil
+		hopServer("Players > " .. tostring(safeLimit))
 		return true
 	end
+
 	return false
 end
 
-Players.PlayerAdded:Connect(function()
+Players.PlayerAdded:Connect(function(plr)
+	if isOnlyAcceptAllowed(plr) then
+		overLimitSince = nil
+		return
+	end
 	task.wait(0.5)
 	checkPlayerCap()
 end)
@@ -518,7 +555,7 @@ task.spawn(function()
 		local tp = getAttrNum("TimePoints")
 		local choc = getAttrNum("Chocolate")
 		if not checkPlayerCap() and not inTrade then
-			setStatus(tp > 100 and "Ready (>100 TP)" or "Farming / Waiting")
+			setStatus(hasReceiverInServer() and "Receiver in server" or (tp > 100 and "Ready (>100 TP)" or "Farming / Waiting"))
 		end
 		postBridge()
 		wTrack({
