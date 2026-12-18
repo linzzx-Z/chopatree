@@ -1,6 +1,6 @@
 -- ═══════════════════════════════════════════════════
--- AUTO TRADE SENDER (MAX 6 PLAYERS + BRIDGE + WSERVICE)
--- FRUITS & PETS BY MUTATION | ANTI-HOP | STRICT FINISH
+-- AUTO TRADE SENDER (MAX 6 PLAYERS HOP + STAY + BRIDGE)
+-- FRUITS BY MUTATION | PETS BY RARITY
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -15,10 +15,11 @@ local BRIDGE_URL = Config.BridgeUrl or ""
 local PLACE_ID = tonumber(Config.PlaceId) or game.PlaceId
 local ONLY_ACCEPT = Config.OnlyAccept or {}
 local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate", "Fruits", "Pets" }
-local MUTATION_FILTER = Config.MutationFilter or { "Astral", "Divine", "Glitch" }
+local FRUIT_MUTATION_FILTER = Config.FruitMutationFilter or Config.MutationFilter or { "Astral", "Divine", "Glitch" }
+local PET_RARITY_FILTER = Config.PetRarityFilter or Config.RarityFilter or { "Astral", "Divine", "Glitch" }
 local MAX_PLAYERS = tonumber(Config.MaxPlayers) or 6
-local RESERVED_SLOTS = tonumber(Config.ReservedSlots) or 1
-local HOP_CONFIRM_DELAY = tonumber(Config.HopConfirmDelay) or 3
+local RESERVED_SLOTS = tonumber(Config.ReservedSlots) or 0
+local HOP_CONFIRM_DELAY = tonumber(Config.HopConfirmDelay) or 2.5
 local SYNC_INTERVAL = tonumber(Config.SyncInterval) or 8
 local FPS_CAP = tonumber(Config.FpsCap) or 5
 
@@ -32,13 +33,7 @@ local teleportBusy = false
 local inTrade = false
 local offeredInSession = false
 local sentReadyInSession = false
-local finishedCalled = false
 local overLimitSince = nil
-
--- Snapshot saldo saat masuk sesi trade untuk deteksi ketat
-local preTradeTP = nil
-local preTradeChoc = nil
-local preTradeItems = 0
 
 local function hasStat(name)
 	if #AUTO_TRADE == 0 then
@@ -46,6 +41,22 @@ local function hasStat(name)
 	end
 	for _, item in ipairs(AUTO_TRADE) do
 		if string.lower(tostring(item)) == string.lower(name) then
+			return true
+		end
+	end
+	return false
+end
+
+local function listMatches(list, value)
+	if type(list) ~= "table" or #list == 0 then
+		return true
+	end
+	local target = string.lower(tostring(value or ""))
+	if target == "" then
+		return false
+	end
+	for _, entry in ipairs(list) do
+		if string.lower(tostring(entry)) == target then
 			return true
 		end
 	end
@@ -60,30 +71,6 @@ end
 
 local function setStatus(txt)
 	currentStatus = tostring(txt)
-end
-
--- ── WService Helpers ───────────────────────────────
-local function wTrack(fields)
-	if WService and WService.track and type(fields) == "table" then
-		pcall(WService.track, fields)
-	end
-end
-
-local function wFinish(reason)
-	if finishedCalled then
-		return
-	end
-	finishedCalled = true
-	setStatus("Done / Finished")
-	wTrack({
-		Status = "Done",
-		TradeDone = 1,
-		TimePoints = getAttrNum("TimePoints"),
-		Chocolate = getAttrNum("Chocolate"),
-	})
-	if WService and WService.finish then
-		pcall(WService.finish, reason or "trade selesai")
-	end
 end
 
 local function postBridge(extraStatus)
@@ -127,7 +114,7 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 end)
 
 local function hopServer(reason)
-	if teleportBusy or finishedCalled then
+	if teleportBusy then
 		return
 	end
 	teleportBusy = true
@@ -174,70 +161,117 @@ local function isOnlyAcceptAllowed(ref)
 	return false
 end
 
+local function isReceiverPlayer(plr)
+	if not plr or plr == LocalPlayer then
+		return false
+	end
+	if type(ONLY_ACCEPT) == "table" and #ONLY_ACCEPT > 0 then
+		for _, allowed in ipairs(ONLY_ACCEPT) do
+			local s = tostring(allowed)
+			if tonumber(s) == plr.UserId or string.lower(s) == string.lower(plr.Name) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 local function hasReceiverInServer()
 	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LocalPlayer and isOnlyAcceptAllowed(plr) then
+		if isReceiverPlayer(plr) then
 			return true
 		end
 	end
 	return false
 end
 
--- ── Scanner Fruits & Pets (Mutation Filter) ────────
-local function hasAllowedMutation(inst)
-	if #MUTATION_FILTER == 0 then
-		return true
-	end
-	local raw = inst:GetAttribute("Mutation")
-		or inst:GetAttribute("Mutations")
-		or inst:GetAttribute("Variant")
-		or ""
-	if tostring(raw) == "" then
-		local val = inst:FindFirstChild("Mutation") or inst:FindFirstChild("Mutations") or inst:FindFirstChild("Variant")
-		if val and val:IsA("ValueBase") then
-			raw = val.Value
+-- ── Scanner Fruits (Mutation) & Pets (Rarity) ──────
+local function getValueChildString(inst, names)
+	for _, n in ipairs(names) do
+		local child = inst:FindFirstChild(n)
+		if child and child:IsA("ValueBase") then
+			local v = tostring(child.Value or "")
+			if v ~= "" then
+				return v
+			end
 		end
 	end
-	local target = string.lower(tostring(raw or ""))
-	for _, m in ipairs(MUTATION_FILTER) do
-		if string.lower(tostring(m)) == target then
-			return true
-		end
-	end
-	return false
+	return ""
 end
 
-local function getItemId(inst)
-	local id = inst:GetAttribute("UUID") or inst:GetAttribute("Id") or inst:GetAttribute("ID")
-	if id and tostring(id) ~= "" then
+local function getItemMeta(inst, keys)
+	for _, k in ipairs(keys) do
+		local attr = inst:GetAttribute(k)
+		if attr ~= nil and tostring(attr) ~= "" then
+			return tostring(attr)
+		end
+	end
+	local val = getValueChildString(inst, keys)
+	if val ~= "" then
+		return val
+	end
+	return ""
+end
+
+local function extractItemId(inst)
+	local id = inst:GetAttribute("UUID") or inst:GetAttribute("Id") or inst:GetAttribute("ID") or inst:GetAttribute("Guid")
+	if id ~= nil and tostring(id) ~= "" then
 		return tostring(id)
+	end
+	local idVal = getValueChildString(inst, { "UUID", "Id", "ID", "Guid" })
+	if idVal ~= "" then
+		return idVal
 	end
 	return inst.Name
 end
 
-local function collectByCategory(category)
-	local list, seen = {}, {}
-	local roots = {}
-	if LocalPlayer:FindFirstChild("Backpack") then table.insert(roots, LocalPlayer.Backpack) end
-	if LocalPlayer.Character then table.insert(roots, LocalPlayer.Character) end
-	local folder = LocalPlayer:FindFirstChild(category == "fruits" and "Fruits" or "Pets")
-	if folder then table.insert(roots, folder) end
+local function collectFilteredItems(category)
+	local results = {}
+	local seen = {}
 
-	for _, root in ipairs(roots) do
-		for _, obj in ipairs(root:GetDescendants()) do
-			local cat = string.lower(tostring(obj:GetAttribute("Type") or obj:GetAttribute("Category") or ""))
-			local matchCat = (category == "fruits" and (cat == "fruit" or cat == "fruits" or root.Name == "Fruits"))
-				or (category == "pets" and (cat == "pet" or cat == "pets" or root.Name == "Pets"))
-			if matchCat and hasAllowedMutation(obj) then
-				local id = getItemId(obj)
-				if not seen[id] then
-					seen[id] = true
-					table.insert(list, id)
+	local containers = {}
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	if backpack then table.insert(containers, backpack) end
+	if LocalPlayer.Character then table.insert(containers, LocalPlayer.Character) end
+
+	for _, folderName in ipairs(category == "fruits" and { "Fruits", "FruitInventory", "Inventory" } or { "Pets", "PetInventory", "Inventory" }) do
+		local f = LocalPlayer:FindFirstChild(folderName)
+		if f then table.insert(containers, f) end
+	end
+
+	local filterList = (category == "fruits") and FRUIT_MUTATION_FILTER or PET_RARITY_FILTER
+	local metaKeys = (category == "fruits")
+		and { "Mutation", "Mutations", "Variant", "Trait" }
+		or { "Rarity", "Tier", "Rank" }
+
+	for _, root in ipairs(containers) do
+		for _, item in ipairs(root:GetDescendants()) do
+			local isCandidate = false
+			if item:IsA("Tool") or item:IsA("Folder") or item:IsA("Configuration") or item:IsA("StringValue") then
+				local lowerName = string.lower(item.Name)
+				local itemType = string.lower(tostring(item:GetAttribute("Type") or item:GetAttribute("Category") or ""))
+				if category == "fruits" then
+					isCandidate = (itemType == "fruit" or itemType == "fruits" or root.Name == "Fruits" or string.find(lowerName, "fruit", 1, true) ~= nil)
+				else
+					isCandidate = (itemType == "pet" or itemType == "pets" or root.Name == "Pets" or string.find(lowerName, "pet", 1, true) ~= nil)
+				end
+			end
+
+			if isCandidate then
+				local metaVal = getItemMeta(item, metaKeys)
+				if listMatches(filterList, metaVal) then
+					local id = extractItemId(item)
+					local key = string.lower(id .. "|" .. metaVal)
+					if not seen[key] then
+						seen[key] = true
+						table.insert(results, id)
+					end
 				end
 			end
 		end
 	end
-	return list
+
+	return results
 end
 
 local function clickButtonAllSignals(btn)
@@ -326,30 +360,14 @@ end
 
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
-local function hasBalanceDropped()
-	if preTradeTP ~= nil and getAttrNum("TimePoints") < preTradeTP then
-		return true
-	end
-	if preTradeChoc ~= nil and getAttrNum("Chocolate") < preTradeChoc then
-		return true
-	end
-	return false
-end
-
 local function pushOfferAndReady()
 	local ptsVal = hasStat("TimePoints") and getAttrNum("TimePoints") or 0
 	local chocVal = hasStat("Chocolate") and getAttrNum("Chocolate") or 0
-	local fruitsList = hasStat("Fruits") and collectByCategory("fruits") or {}
-	local petsList = hasStat("Pets") and collectByCategory("pets") or {}
+	local fruitsList = hasStat("Fruits") and collectFilteredItems("fruits") or {}
+	local petsList = hasStat("Pets") and collectFilteredItems("pets") or {}
 
 	if ptsVal <= 0 and chocVal <= 0 and #fruitsList == 0 and #petsList == 0 then
 		return
-	end
-
-	if preTradeTP == nil then
-		preTradeTP = ptsVal
-		preTradeChoc = chocVal
-		preTradeItems = #fruitsList + #petsList
 	end
 
 	local payload = {
@@ -375,6 +393,8 @@ local function pushOfferAndReady()
 			tradeRemote:FireServer("ready", true, {
 				chocolate = chocVal,
 				points = ptsVal,
+				fruits = fruitsList,
+				pets = petsList,
 			})
 		end)
 	end
@@ -388,46 +408,11 @@ pGui.DescendantAdded:Connect(function(desc)
 end)
 
 task.spawn(function()
-	while not finishedCalled do
+	while true do
 		scanAndHandlePopup()
 		task.wait(0.25)
 	end
 end)
-
--- Watcher ketat: jika saldo berkurang saat/tepat setelah sesi offer+ready
-local function watchTradeFinish(didOffer, didReady)
-	task.delay(0.8, function()
-		if finishedCalled then
-			return
-		end
-		local dropped = hasBalanceDropped()
-		if dropped then
-			postBridge("Done / Balance Dropped")
-			wFinish("trade selesai (saldo berkurang)")
-		elseif didOffer and didReady then
-			postBridge("Done / Offer Ready Closed")
-			wFinish("trade selesai (offer & ready)")
-		elseif preTradeItems > 0 and didOffer then
-			postBridge("Done / Item Offered Closed")
-			wFinish("trade selesai (item offered)")
-		end
-	end)
-end
-
--- Deteksi langsung perubahan attribute TimePoints / Chocolate saat sedang inTrade
-for _, attr in ipairs({ "TimePoints", "Chocolate" }) do
-	LocalPlayer:GetAttributeChangedSignal(attr):Connect(function()
-		if finishedCalled then
-			return
-		end
-		if inTrade or offeredInSession then
-			if hasBalanceDropped() then
-				postBridge("Done / Attr Dropped")
-				wFinish("trade selesai (" .. attr .. " berkurang)")
-			end
-		end
-	end)
-end
 
 tradeRemote.OnClientEvent:Connect(function(action, data)
 	if action == "state" and type(data) == "table" then
@@ -442,29 +427,16 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 		overLimitSince = nil
 		setStatus("Trading")
 		postBridge("Trading")
-		wTrack({ Status = "Trading" })
 		pushOfferAndReady()
 		return
 	elseif action == "closed" then
-		local didOffer = offeredInSession
-		local didReady = sentReadyInSession
 		inTrade = false
 		offeredInSession = false
 		sentReadyInSession = false
-
-		if didOffer or hasBalanceDropped() then
-			setStatus("Verifying Trade...")
-			postBridge("Verifying Trade")
-			watchTradeFinish(didOffer, didReady)
-		else
-			preTradeTP = nil
-			preTradeChoc = nil
-			preTradeItems = 0
-			setStatus("Idle / Waiting")
-			task.delay(0.6, function()
-				postBridge()
-			end)
-		end
+		setStatus("Idle / Waiting")
+		task.delay(0.6, function()
+			postBridge()
+		end)
 		return
 	end
 
@@ -497,9 +469,9 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 	end)
 end)
 
--- Cek batas player saat masuk dan saat player baru join (anti-hop saat Receiver ada)
+-- Cek batas player saat masuk dan saat player baru join
 local function checkPlayerCap()
-	if inTrade or finishedCalled or hasReceiverInServer() then
+	if inTrade or hasReceiverInServer() then
 		overLimitSince = nil
 		return false
 	end
@@ -530,7 +502,7 @@ local function checkPlayerCap()
 end
 
 Players.PlayerAdded:Connect(function(plr)
-	if isOnlyAcceptAllowed(plr) then
+	if isReceiverPlayer(plr) then
 		overLimitSince = nil
 		return
 	end
@@ -541,28 +513,18 @@ end)
 if not checkPlayerCap() then
 	setStatus("Idle / Waiting")
 	postBridge()
-	wTrack({
-		TimePoints = getAttrNum("TimePoints"),
-		Chocolate = getAttrNum("Chocolate"),
-		Status = currentStatus,
-		TradeDone = 0,
-	})
 end
 
 task.spawn(function()
-	while not finishedCalled do
+	while true do
 		task.wait(SYNC_INTERVAL)
-		local tp = getAttrNum("TimePoints")
-		local choc = getAttrNum("Chocolate")
 		if not checkPlayerCap() and not inTrade then
-			setStatus(hasReceiverInServer() and "Receiver in server" or (tp > 100 and "Ready (>100 TP)" or "Farming / Waiting"))
+			if hasReceiverInServer() then
+				setStatus("Receiver in server")
+			else
+				setStatus(getAttrNum("TimePoints") > 100 and "Ready (>100 TP)" or "Farming / Waiting")
+			end
 		end
 		postBridge()
-		wTrack({
-			TimePoints = tp,
-			Chocolate = choc,
-			Status = currentStatus,
-			TradeDone = 0,
-		})
 	end
 end)
