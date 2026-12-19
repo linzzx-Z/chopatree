@@ -1,6 +1,7 @@
 -- ═══════════════════════════════════════════════════
 -- AUTO TRADE SENDER (MAX 6 PLAYERS HOP + STAY + BRIDGE)
 -- FRUITS BY MUTATION & GIANT MIN (MAX 8/TRADE) | BRIDGE FRUITSCOUNT
+-- FIX: NON-BLOCKING BRIDGE + IGNORE NON-STATE IN TRADE + OFFER RETRY & DIAGNOSTIC
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -24,6 +25,12 @@ local HOP_CONFIRM_DELAY = tonumber(Config.HopConfirmDelay) or 2.5
 local SYNC_INTERVAL = tonumber(Config.SyncInterval) or 8
 local FPS_CAP = tonumber(Config.FpsCap) or 5
 
+local MAX_OFFER_RETRIES = 5
+local OFFER_RETRY_INTERVAL = 0.85
+local MAX_READY_RETRIES = 5
+local READY_RETRY_INTERVAL = 1.0
+local TRADING_BRIDGE_COOLDOWN = 4.0
+
 if type(setfpscap) == "function" then
 	pcall(setfpscap, FPS_CAP)
 end
@@ -36,6 +43,29 @@ local offeredInSession = false
 local sentReadyInSession = false
 local tradeSessionId = 0
 local overLimitSince = nil
+
+local lastStateData = nil
+local offerAttempts = 0
+local readyAttempts = 0
+local lastOfferAt = -999
+local lastReadyAt = -999
+local emptyCheckPending = false
+local retryPending = false
+local cancelAfterFailPending = false
+local lastTradingBridgeAt = -999
+
+local function resetTradeSessionState()
+	offeredInSession = false
+	sentReadyInSession = false
+	lastStateData = nil
+	offerAttempts = 0
+	readyAttempts = 0
+	lastOfferAt = -999
+	lastReadyAt = -999
+	emptyCheckPending = false
+	retryPending = false
+	cancelAfterFailPending = false
+end
 
 local function hasStat(name)
 	if #AUTO_TRADE == 0 then
@@ -75,6 +105,21 @@ local function setStatus(txt)
 	currentStatus = tostring(txt)
 end
 
+local function countTableEntries(tbl)
+	if type(tbl) ~= "table" then
+		return 0
+	end
+	local n = #tbl
+	if n > 0 then
+		return n
+	end
+	local count = 0
+	for _ in pairs(tbl) do
+		count = count + 1
+	end
+	return count
+end
+
 -- ── Scanner Fruits by Mutasi / GiantMin ─────────────
 local function getGiantPercent(inst)
 	local pctStr = string.match(string.lower(inst.Name), "giant%s*%+?%s*(%d+%.?%d*)%%")
@@ -82,6 +127,33 @@ local function getGiantPercent(inst)
 		return tonumber(pctStr) or 0
 	end
 	return 0
+end
+
+local function matchesFruitFilter(item)
+	if not item:IsA("Tool") or item:GetAttribute("Fruit") == nil then
+		return false
+	end
+	local mutation = item:GetAttribute("Mutation")
+	local matchMut = listMatches(FRUIT_MUTATION_FILTER, mutation)
+	local matchGiant = (GIANT_MIN > 0) and (getGiantPercent(item) >= GIANT_MIN)
+	return matchMut or matchGiant
+end
+
+local function countEquippedMatchingFruits()
+	if not hasStat("Fruits") then
+		return 0
+	end
+	local char = LocalPlayer.Character
+	if not char then
+		return 0
+	end
+	local count = 0
+	for _, item in ipairs(char:GetChildren()) do
+		if matchesFruitFilter(item) then
+			count = count + 1
+		end
+	end
+	return count
 end
 
 local function collectFilteredFruits(limit)
@@ -99,20 +171,14 @@ local function collectFilteredFruits(limit)
 
 	local totalCount = 0
 	for _, item in ipairs(backpack:GetChildren()) do
-		if item:IsA("Tool") and item:GetAttribute("Fruit") ~= nil then
-			local mutation = item:GetAttribute("Mutation")
-			local matchMut = listMatches(FRUIT_MUTATION_FILTER, mutation)
-			local matchGiant = (GIANT_MIN > 0) and (getGiantPercent(item) >= GIANT_MIN)
-
-			if matchMut or matchGiant then
-				local uid = item:GetAttribute("Uid")
-				local key = (uid ~= nil and tostring(uid) ~= "") and tostring(uid) or item
-				if not seen[key] then
-					seen[key] = true
-					totalCount = totalCount + 1
-					if not limit or #results < limit then
-						table.insert(results, item)
-					end
+		if matchesFruitFilter(item) then
+			local uid = item:GetAttribute("Uid")
+			local key = (uid ~= nil and tostring(uid) ~= "") and tostring(uid) or item
+			if not seen[key] then
+				seen[key] = true
+				totalCount = totalCount + 1
+				if not limit or #results < limit then
+					table.insert(results, item)
 				end
 			end
 		end
@@ -155,6 +221,10 @@ local function postBridge(extraStatus)
 	end)
 end
 
+local function postBridgeAsync(extraStatus)
+	task.spawn(postBridge, extraStatus)
+end
+
 TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, errorMessage)
 	if player == LocalPlayer then
 		teleportBusy = false
@@ -169,7 +239,7 @@ local function hopServer(reason)
 	end
 	teleportBusy = true
 	setStatus("Hopping (" .. tostring(reason) .. ")")
-	postBridge()
+	postBridgeAsync()
 
 	pcall(function()
 		TeleportService:Teleport(PLACE_ID, LocalPlayer)
@@ -264,6 +334,9 @@ local function isTrulyVisible(guiObj)
 end
 
 local function scanAndHandlePopup()
+	if inTrade then
+		return false
+	end
 	local pGui = LocalPlayer:FindFirstChild("PlayerGui")
 	if not pGui then return false end
 
@@ -321,16 +394,47 @@ end
 
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
-local function pushOfferAndReady()
+local function logOfferDiagnostic(attempt, stateData, ptsVal, chocVal, fruitsList)
+	local keys = {}
+	if type(stateData) == "table" then
+		for k in pairs(stateData) do
+			table.insert(keys, tostring(k))
+		end
+	end
+	local sample = fruitsList[1]
+	warn(string.format(
+		"[Sender] Offer #%d belum terbaca di server | pts=%d choc=%d fruits=%d | dataKeys=%s | sample=%s | uid=%s | mut=%s",
+		attempt,
+		ptsVal,
+		chocVal,
+		#fruitsList,
+		table.concat(keys, ","),
+		sample and sample.Name or "nil",
+		sample and tostring(sample:GetAttribute("Uid")) or "nil",
+		sample and tostring(sample:GetAttribute("Mutation")) or "nil"
+	))
+end
+
+local function pushOfferAndReady(stateData)
+	if not inTrade then
+		return
+	end
+	local sid = tradeSessionId
+	local activeState = (type(stateData) == "table" and stateData) or lastStateData
+
 	local ptsVal = hasStat("TimePoints") and getAttrNum("TimePoints") or 0
 	local chocVal = hasStat("Chocolate") and getAttrNum("Chocolate") or 0
 	local fruitsList = collectFilteredFruits(MAX_FRUITS_PER_TRADE)
-	local sid = tradeSessionId
 
 	if ptsVal <= 0 and chocVal <= 0 and #fruitsList == 0 then
-		if not offeredInSession then
-			offeredInSession = true
-			task.delay(0.15, function()
+		local equippedCount = countEquippedMatchingFruits()
+		if equippedCount > 0 then
+			warn(string.format("[Sender] %d fruit cocok ada di Character (equipped), bukan Backpack.", equippedCount))
+		end
+		if not emptyCheckPending then
+			emptyCheckPending = true
+			task.delay(0.25, function()
+				emptyCheckPending = false
 				if inTrade and sid == tradeSessionId then
 					local p = hasStat("TimePoints") and getAttrNum("TimePoints") or 0
 					local c = hasStat("Chocolate") and getAttrNum("Chocolate") or 0
@@ -340,8 +444,7 @@ local function pushOfferAndReady()
 							tradeRemote:FireServer("cancel")
 						end)
 					else
-						offeredInSession = false
-						pushOfferAndReady()
+						pushOfferAndReady(lastStateData)
 					end
 				end
 			end)
@@ -357,14 +460,98 @@ local function pushOfferAndReady()
 		eggs = {},
 	}
 
-	if not offeredInSession then
-		offeredInSession = true
-		pcall(function()
-			tradeRemote:FireServer("offer", payload)
-		end)
+	local mine = type(activeState) == "table" and (activeState.mine or activeState.yours or activeState.ours) or nil
+	if type(mine) == "table" then
+		local minePts = tonumber(mine.points) or 0
+		local mineChoc = tonumber(mine.chocolate) or 0
+		local mineFruits = countTableEntries(mine.fruits)
+		local mineHasItems = (minePts > 0 or mineChoc > 0 or mineFruits > 0)
+
+		if not mineHasItems then
+			if offerAttempts < MAX_OFFER_RETRIES then
+				if (os.clock() - lastOfferAt) >= OFFER_RETRY_INTERVAL then
+					offerAttempts = offerAttempts + 1
+					lastOfferAt = os.clock()
+					offeredInSession = true
+
+					local ok, err = pcall(function()
+						tradeRemote:FireServer("offer", payload)
+					end)
+					if not ok then
+						warn("[Sender] FireServer offer error:", tostring(err))
+					end
+
+					if offerAttempts >= 2 then
+						logOfferDiagnostic(offerAttempts, activeState, ptsVal, chocVal, fruitsList)
+					end
+				end
+
+				if not retryPending then
+					retryPending = true
+					task.delay(OFFER_RETRY_INTERVAL + 0.1, function()
+						retryPending = false
+						if inTrade and sid == tradeSessionId then
+							pushOfferAndReady(lastStateData)
+						end
+					end)
+				end
+			elseif not cancelAfterFailPending then
+				cancelAfterFailPending = true
+				logOfferDiagnostic(offerAttempts, activeState, ptsVal, chocVal, fruitsList)
+				warn("[Sender] Offer tetap kosong setelah " .. tostring(MAX_OFFER_RETRIES) .. "x percobaan, menutup trade agar tidak stuck.")
+				task.delay(0.8, function()
+					if inTrade and sid == tradeSessionId then
+						local m = type(lastStateData) == "table" and (lastStateData.mine or lastStateData.yours or lastStateData.ours) or nil
+						local stillEmpty = (type(m) == "table")
+							and ((tonumber(m.points) or 0) <= 0)
+							and ((tonumber(m.chocolate) or 0) <= 0)
+							and (countTableEntries(m.fruits) == 0)
+						if stillEmpty then
+							pcall(function()
+								tradeRemote:FireServer("cancel")
+							end)
+						end
+					end
+				end)
+			end
+			return
+		end
+
+		-- Offer sudah terbaca di server -> kirim ready
+		if activeState.readyMine == true then
+			return
+		end
+		if readyAttempts < MAX_READY_RETRIES and (os.clock() - lastReadyAt) >= READY_RETRY_INTERVAL then
+			readyAttempts = readyAttempts + 1
+			lastReadyAt = os.clock()
+			sentReadyInSession = true
+			local ok, err = pcall(function()
+				tradeRemote:FireServer("ready", true, {
+					chocolate = chocVal,
+					points = ptsVal,
+					fruits = fruitsList,
+					pets = {},
+				})
+			end)
+			if not ok then
+				warn("[Sender] FireServer ready error:", tostring(err))
+			end
+		end
+		return
 	end
 
-	task.wait(0.1)
+	-- Fallback bila server tidak menyertakan tabel mine/yours/ours di event state
+	if not offeredInSession then
+		offeredInSession = true
+		local ok, err = pcall(function()
+			tradeRemote:FireServer("offer", payload)
+		end)
+		if not ok then
+			warn("[Sender] FireServer offer error:", tostring(err))
+		end
+	end
+
+	task.wait(0.15)
 
 	if not inTrade or sid ~= tradeSessionId then
 		return
@@ -372,7 +559,7 @@ local function pushOfferAndReady()
 
 	if not sentReadyInSession then
 		sentReadyInSession = true
-		pcall(function()
+		local ok, err = pcall(function()
 			tradeRemote:FireServer("ready", true, {
 				chocolate = chocVal,
 				points = ptsVal,
@@ -380,6 +567,9 @@ local function pushOfferAndReady()
 				pets = {},
 			})
 		end)
+		if not ok then
+			warn("[Sender] FireServer ready error:", tostring(err))
+		end
 	end
 end
 
@@ -406,24 +596,43 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 			end)
 			return
 		end
-		if not inTrade then
+
+		local enteringTrade = not inTrade
+		if enteringTrade then
 			tradeSessionId = tradeSessionId + 1
+			resetTradeSessionState()
 		end
 		inTrade = true
 		overLimitSince = nil
+		lastStateData = data
 		setStatus("Trading")
-		postBridge("Trading")
-		pushOfferAndReady()
+
+		if enteringTrade or (os.clock() - lastTradingBridgeAt) >= TRADING_BRIDGE_COOLDOWN then
+			lastTradingBridgeAt = os.clock()
+			postBridgeAsync("Trading")
+		end
+
+		pushOfferAndReady(data)
 		return
 	elseif action == "closed" then
 		tradeSessionId = tradeSessionId + 1
 		inTrade = false
-		offeredInSession = false
-		sentReadyInSession = false
+		resetTradeSessionState()
 		setStatus("Idle / Waiting")
 		task.delay(1.0, function()
-			postBridge()
+			postBridgeAsync()
 		end)
+		return
+	end
+
+	-- Jangan sampai event notice/error lain selama inTrade memicu decline/cancel
+	if inTrade then
+		if data ~= nil then
+			local okEnc, encoded = pcall(function()
+				return typeof(data) == "table" and HttpService:JSONEncode(data) or tostring(data)
+			end)
+			warn("[Sender] Event trade saat inTrade:", tostring(action), okEnc and encoded or tostring(data))
+		end
 		return
 	end
 
@@ -499,7 +708,7 @@ end)
 
 if not checkPlayerCap() then
 	setStatus("Idle / Waiting")
-	postBridge()
+	postBridgeAsync()
 end
 
 task.spawn(function()
