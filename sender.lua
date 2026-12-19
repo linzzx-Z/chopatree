@@ -1,6 +1,6 @@
 -- ═══════════════════════════════════════════════════
 -- AUTO TRADE SENDER (MAX 6 PLAYERS HOP + STAY + BRIDGE)
--- FRUITS BY MUTATION & GIANT MIN | PETS REMOVED
+-- FRUITS BY MUTATION & GIANT MIN (MAX 8/TRADE) | BRIDGE FRUITSCOUNT
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -17,6 +17,7 @@ local ONLY_ACCEPT = Config.OnlyAccept or {}
 local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate", "Fruits" }
 local FRUIT_MUTATION_FILTER = Config.FruitMutationFilter or Config.MutationFilter or { "Astral", "Divine", "Glitch" }
 local GIANT_MIN = tonumber(Config.GiantMin) or 0
+local MAX_FRUITS_PER_TRADE = math.max(1, tonumber(Config.MaxFruitsPerTrade) or 8)
 local MAX_PLAYERS = tonumber(Config.MaxPlayers) or 6
 local RESERVED_SLOTS = tonumber(Config.ReservedSlots) or 0
 local HOP_CONFIRM_DELAY = tonumber(Config.HopConfirmDelay) or 2.5
@@ -33,6 +34,7 @@ local teleportBusy = false
 local inTrade = false
 local offeredInSession = false
 local sentReadyInSession = false
+local tradeSessionId = 0
 local overLimitSince = nil
 
 local function hasStat(name)
@@ -73,6 +75,52 @@ local function setStatus(txt)
 	currentStatus = tostring(txt)
 end
 
+-- ── Scanner Fruits by Mutasi / GiantMin ─────────────
+local function getGiantPercent(inst)
+	local pctStr = string.match(string.lower(inst.Name), "giant%s*%+?%s*(%d+%.?%d*)%%")
+	if pctStr then
+		return tonumber(pctStr) or 0
+	end
+	return 0
+end
+
+local function collectFilteredFruits(limit)
+	local results = {}
+	local seen = {}
+
+	if not hasStat("Fruits") then
+		return results, 0
+	end
+
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	if not backpack then
+		return results, 0
+	end
+
+	local totalCount = 0
+	for _, item in ipairs(backpack:GetChildren()) do
+		if item:IsA("Tool") and item:GetAttribute("Fruit") ~= nil then
+			local mutation = item:GetAttribute("Mutation")
+			local matchMut = listMatches(FRUIT_MUTATION_FILTER, mutation)
+			local matchGiant = (GIANT_MIN > 0) and (getGiantPercent(item) >= GIANT_MIN)
+
+			if matchMut or matchGiant then
+				local uid = item:GetAttribute("Uid")
+				local key = (uid ~= nil and tostring(uid) ~= "") and tostring(uid) or item
+				if not seen[key] then
+					seen[key] = true
+					totalCount = totalCount + 1
+					if not limit or #results < limit then
+						table.insert(results, item)
+					end
+				end
+			end
+		end
+	end
+
+	return results, totalCount
+end
+
 local function postBridge(extraStatus)
 	if BRIDGE_URL == "" or not requestFunc then
 		return
@@ -80,6 +128,7 @@ local function postBridge(extraStatus)
 
 	local tp = getAttrNum("TimePoints")
 	local choc = getAttrNum("Chocolate")
+	local _, fruitsCount = collectFilteredFruits(0)
 	local statusText = extraStatus or currentStatus
 
 	local payload = {
@@ -90,6 +139,7 @@ local function postBridge(extraStatus)
 		jobId = tostring(game.JobId),
 		timePoints = tp,
 		chocolate = choc,
+		fruitsCount = fruitsCount,
 		playersCount = #Players:GetPlayers(),
 		maxPlayers = MAX_PLAYERS,
 		status = statusText,
@@ -185,44 +235,6 @@ local function hasReceiverInServer()
 	return false
 end
 
--- ── Scanner Fruits by Mutasi / GiantMin (Backpack Tool Instance) ──
-local function getGiantPercent(inst)
-	local pctStr = string.match(string.lower(inst.Name), "giant%s*%+?%s*(%d+%.?%d*)%%")
-	if pctStr then
-		return tonumber(pctStr) or 0
-	end
-	return 0
-end
-
-local function collectFilteredFruits()
-	local results = {}
-	local seen = {}
-
-	local backpack = LocalPlayer:FindFirstChild("Backpack")
-	if not backpack then
-		return results
-	end
-
-	for _, item in ipairs(backpack:GetChildren()) do
-		if item:IsA("Tool") and item:GetAttribute("Fruit") ~= nil then
-			local mutation = item:GetAttribute("Mutation")
-			local matchMut = listMatches(FRUIT_MUTATION_FILTER, mutation)
-			local matchGiant = (GIANT_MIN > 0) and (getGiantPercent(item) >= GIANT_MIN)
-
-			if matchMut or matchGiant then
-				local uid = item:GetAttribute("Uid")
-				local key = (uid ~= nil and tostring(uid) ~= "") and tostring(uid) or item
-				if not seen[key] then
-					seen[key] = true
-					table.insert(results, item)
-				end
-			end
-		end
-	end
-
-	return results
-end
-
 local function clickButtonAllSignals(btn)
 	if type(getconnections) ~= "function" then
 		return
@@ -312,9 +324,28 @@ local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remo
 local function pushOfferAndReady()
 	local ptsVal = hasStat("TimePoints") and getAttrNum("TimePoints") or 0
 	local chocVal = hasStat("Chocolate") and getAttrNum("Chocolate") or 0
-	local fruitsList = hasStat("Fruits") and collectFilteredFruits() or {}
+	local fruitsList = collectFilteredFruits(MAX_FRUITS_PER_TRADE)
+	local sid = tradeSessionId
 
 	if ptsVal <= 0 and chocVal <= 0 and #fruitsList == 0 then
+		if not offeredInSession then
+			offeredInSession = true
+			task.delay(0.15, function()
+				if inTrade and sid == tradeSessionId then
+					local p = hasStat("TimePoints") and getAttrNum("TimePoints") or 0
+					local c = hasStat("Chocolate") and getAttrNum("Chocolate") or 0
+					local f = collectFilteredFruits(MAX_FRUITS_PER_TRADE)
+					if p <= 0 and c <= 0 and #f == 0 then
+						pcall(function()
+							tradeRemote:FireServer("cancel")
+						end)
+					else
+						offeredInSession = false
+						pushOfferAndReady()
+					end
+				end
+			end)
+		end
 		return
 	end
 
@@ -334,6 +365,10 @@ local function pushOfferAndReady()
 	end
 
 	task.wait(0.1)
+
+	if not inTrade or sid ~= tradeSessionId then
+		return
+	end
 
 	if not sentReadyInSession then
 		sentReadyInSession = true
@@ -371,6 +406,9 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 			end)
 			return
 		end
+		if not inTrade then
+			tradeSessionId = tradeSessionId + 1
+		end
 		inTrade = true
 		overLimitSince = nil
 		setStatus("Trading")
@@ -378,11 +416,12 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 		pushOfferAndReady()
 		return
 	elseif action == "closed" then
+		tradeSessionId = tradeSessionId + 1
 		inTrade = false
 		offeredInSession = false
 		sentReadyInSession = false
 		setStatus("Idle / Waiting")
-		task.delay(0.6, function()
+		task.delay(1.0, function()
 			postBridge()
 		end)
 		return
@@ -470,7 +509,13 @@ task.spawn(function()
 			if hasReceiverInServer() then
 				setStatus("Receiver in server")
 			else
-				setStatus(getAttrNum("TimePoints") > 100 and "Ready (>100 TP)" or "Farming / Waiting")
+				local tp = getAttrNum("TimePoints")
+				local _, fruitsCnt = collectFilteredFruits(0)
+				if tp > 100 or fruitsCnt > 0 then
+					setStatus(string.format("Ready (%d TP | %d Fruits)", tp, fruitsCnt))
+				else
+					setStatus("Farming / Waiting")
+				end
 			end
 		end
 		postBridge()
