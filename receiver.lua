@@ -14,7 +14,7 @@ local Config = getgenv().ReceiverConfig or {}
 local BRIDGE_URL = Config.BridgeUrl or ""
 local WEBHOOK_URL = Config.Webhook or ""
 local MIN_POINTS = tonumber(Config.MinPoints) or 100
-local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate" }
+local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate", "Fruits" }
 local ALLOWED_SENDERS = Config.AllowedSenders or {}
 local AUTO_ACCEPT = (Config.AutoAccept ~= false)
 local POLL_INTERVAL = tonumber(Config.PollInterval) or 5
@@ -72,6 +72,7 @@ local activePartner = nil
 local activePartnerName = nil
 local lastPoints = 0
 local lastChocolate = 0
+local lastFruitsCount = 0
 local sentReady = false
 local teleportBusy = false
 
@@ -124,6 +125,36 @@ local function getHolding(attrName)
 		return val
 	end
 	return tonumber(val) or 0
+end
+
+local function countHoldingFruitsByMutation()
+	local counts = { Divine = 0, Astral = 0, Glitch = 0 }
+	local seen = {}
+	local roots = { LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }
+
+	for _, root in ipairs(roots) do
+		if root then
+			for _, item in ipairs(root:GetChildren()) do
+				if item:IsA("Tool") and item:GetAttribute("Fruit") ~= nil then
+					local uid = tostring(item:GetAttribute("Uid") or item:GetDebugId())
+					if not seen[uid] then
+						seen[uid] = true
+						local mut = string.lower(tostring(item:GetAttribute("Mutation") or ""))
+						if mut == "divine" then
+							counts.Divine += 1
+						elseif mut == "astral" then
+							counts.Astral += 1
+						elseif mut == "glitch" then
+							counts.Glitch += 1
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local total = counts.Divine + counts.Astral + counts.Glitch
+	return counts, total
 end
 
 local function resolvePlayer(ref)
@@ -195,22 +226,44 @@ local function postReceiverStatus(statusText, targetName)
 	end)
 end
 
-local function sendWebhook(titleLabel, amount, holding, senderName)
-	if WEBHOOK_URL == "" or amount <= 0 or not requestFunc then
+local function sendCombinedWebhook(pts, choc, fruitsCount, senderName)
+	if WEBHOOK_URL == "" or not requestFunc then
+		return
+	end
+	if pts <= 0 and choc <= 0 and fruitsCount <= 0 then
 		return
 	end
 
+	local receivedParts = {}
+	if hasStat("TimePoints") and pts > 0 then
+		table.insert(receivedParts, "TimePoints (x" .. tostring(pts) .. ")")
+	end
+	if hasStat("Chocolate") and choc > 0 then
+		table.insert(receivedParts, "Chocolate (x" .. tostring(choc) .. ")")
+	end
+	if hasStat("Fruits") and fruitsCount > 0 then
+		table.insert(receivedParts, "Fruits (x" .. tostring(fruitsCount) .. ")")
+	end
+	if #receivedParts == 0 then
+		return
+	end
+
+	local mutCounts, mutTotal = countHoldingFruitsByMutation()
+	local holdingText = string.format(
+		"Total: %d (Divine: %d | Astral: %d | Glitch: %d)",
+		mutTotal, mutCounts.Divine, mutCounts.Astral, mutCounts.Glitch
+	)
+
 	local payload = {
 		["embeds"] = {{
-			["title"] = "📥 TRADE RECEIVED: " .. titleLabel .. "!",
+			["title"] = "📥 TRADE RECEIVED!",
 			["color"] = 3066993,
 			["description"] = string.format(
-				"**Sender:** `%s`\n**Receiver:** `%s`\n**Received:** `%s (x%s)`\n**Now Holding:** `%s`",
+				"**Sender:** `%s`\n**Receiver:** `%s`\n**Received:** `%s`\n**Now Holding:** `%s`",
 				senderName or "Unknown",
 				LocalPlayer.Name,
-				titleLabel,
-				tostring(amount),
-				tostring(holding)
+				table.concat(receivedParts, " • "),
+				holdingText
 			),
 			["footer"] = {
 				["text"] = "Chop a Tree Auto Trade • " .. LocalPlayer.Name,
@@ -407,12 +460,16 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 		local theirs = data.theirs or {}
 		local pts = tonumber(theirs.points) or 0
 		local choc = tonumber(theirs.chocolate) or 0
+		local fruitsCnt = (type(theirs.fruits) == "table" and #theirs.fruits) or 0
 
 		if pts > 0 then lastPoints = pts end
 		if choc > 0 then lastChocolate = choc end
+		if fruitsCnt > 0 then lastFruitsCount = fruitsCnt end
 
 		if AUTO_ACCEPT and not data.readyMine and not sentReady then
-			local validOffer = (hasStat("TimePoints") and pts > 0) or (hasStat("Chocolate") and choc > 0)
+			local validOffer = (hasStat("TimePoints") and pts > 0)
+				or (hasStat("Chocolate") and choc > 0)
+				or (hasStat("Fruits") and fruitsCnt > 0)
 			if validOffer then
 				sentReady = true
 				pcall(function()
@@ -428,12 +485,7 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 			local partnerPlayer = resolvePlayer(activePartner)
 			local senderName = (partnerPlayer and partnerPlayer.Name) or activePartnerName or tostring(activePartner)
 			if not partnerPlayer or isTargetAllowed(partnerPlayer) then
-				if hasStat("TimePoints") and lastPoints > 0 then
-					sendWebhook("TimePoints", lastPoints, getHolding("TimePoints"), senderName)
-				end
-				if hasStat("Chocolate") and lastChocolate > 0 then
-					sendWebhook("Chocolate", lastChocolate, getHolding("Chocolate"), senderName)
-				end
+				sendCombinedWebhook(lastPoints, lastChocolate, lastFruitsCount, senderName)
 			end
 		end
 		inTrade = false
@@ -441,6 +493,7 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 		activePartnerName = nil
 		lastPoints = 0
 		lastChocolate = 0
+		lastFruitsCount = 0
 		sentReady = false
 		postReceiverStatus("Trade finished, checking next", "")
 	end
