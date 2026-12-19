@@ -1,6 +1,6 @@
 -- ═══════════════════════════════════════════════════
 -- AUTO TRADE SENDER (MAX 6 PLAYERS HOP + STAY + BRIDGE)
--- FRUITS BY MUTATION
+-- FRUITS BY MUTATION | PETS REMOVED
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -184,92 +184,25 @@ local function hasReceiverInServer()
 	return false
 end
 
--- ── Scanner Fruits (Mutation) ──────
-local function getValueChildString(inst, names)
-	for _, n in ipairs(names) do
-		local child = inst:FindFirstChild(n)
-		if child and child:IsA("ValueBase") then
-			local v = tostring(child.Value or "")
-			if v ~= "" then
-				return v
-			end
-		end
-	end
-	return ""
-end
-
-local function getItemMeta(inst, keys)
-	for _, k in ipairs(keys) do
-		local attr = inst:GetAttribute(k)
-		if attr ~= nil and tostring(attr) ~= "" then
-			return tostring(attr)
-		end
-	end
-	local val = getValueChildString(inst, keys)
-	if val ~= "" then
-		return val
-	end
-	return ""
-end
-
-local function extractItemId(inst)
-	local id = inst:GetAttribute("UUID") or inst:GetAttribute("Id") or inst:GetAttribute("ID") or inst:GetAttribute("Guid")
-	if id ~= nil and tostring(id) ~= "" then
-		return tostring(id)
-	end
-	local idVal = getValueChildString(inst, { "UUID", "Id", "ID", "Guid" })
-	if idVal ~= "" then
-		return idVal
-	end
-	return inst.Name
-end
-
+-- ── Scanner Fruits by Mutasi (Backpack Tool: Fruit, Mutation, Uid) ──
 local function collectFilteredFruits()
 	local results = {}
 	local seen = {}
 
-	local containers = {}
 	local backpack = LocalPlayer:FindFirstChild("Backpack")
-	if backpack then table.insert(containers, backpack) end
-	if LocalPlayer.Character then table.insert(containers, LocalPlayer.Character) end
-
-	for _, folderName in ipairs({ "Fruits", "FruitInventory", "Inventory" }) do
-		local f = LocalPlayer:FindFirstChild(folderName)
-		if f then table.insert(containers, f) end
+	if not backpack then
+		return results
 	end
 
-	for _, root in ipairs(containers) do
-		for _, item in ipairs(root:GetDescendants()) do
-			if item:IsA("Tool") then
-				-- Fruit asli: Tool punya attribute "Fruit" (nama spesies) & "Mutation".
-				-- Nama Tool-nya sendiri bisa "Volcanic Coral Kiwi" (gak mengandung kata "fruit"),
-				-- jadi deteksi lewat attribute "Fruit", bukan nama/Type.
-				local fruitSpecies = item:GetAttribute("Fruit")
-				local isCandidate = fruitSpecies ~= nil
-				if not isCandidate then
-					-- fallback lama, jaga-jaga kalau game lain beda struktur
-					local lowerName = string.lower(item.Name)
-					local itemType = string.lower(tostring(item:GetAttribute("Type") or item:GetAttribute("Category") or ""))
-					isCandidate = (itemType == "fruit" or itemType == "fruits" or root.Name == "Fruits" or string.find(lowerName, "fruit", 1, true) ~= nil)
-				end
-
-				if isCandidate then
-					local mutation = tostring(item:GetAttribute("Mutation") or "")
-					if listMatches(FRUIT_MUTATION_FILTER, mutation) then
-						local id = tostring(
-							item:GetAttribute("Uid")
-								or item:GetAttribute("UUID")
-								or item:GetAttribute("Id")
-								or item:GetAttribute("ID")
-								or item:GetAttribute("Guid")
-								or item.Name
-						)
-						local key = string.lower(id .. "|" .. mutation)
-						if not seen[key] then
-							seen[key] = true
-							table.insert(results, id)
-						end
-					end
+	for _, item in ipairs(backpack:GetChildren()) do
+		if item:IsA("Tool") and item:GetAttribute("Fruit") ~= nil then
+			local uid = item:GetAttribute("Uid")
+			local mutation = item:GetAttribute("Mutation")
+			if uid ~= nil and tostring(uid) ~= "" and listMatches(FRUIT_MUTATION_FILTER, mutation) then
+				local id = tostring(uid)
+				if not seen[id] then
+					seen[id] = true
+					table.insert(results, id)
 				end
 			end
 		end
