@@ -1,5 +1,6 @@
 -- ═══════════════════════════════════════════════════
 -- AUTO TRADE RECEIVER (ONLY JOIN SENDER JOBID)
+-- LOCK BY BRIDGE FRUITSCOUNT | SINGLE ORANGE WEBHOOK
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -20,9 +21,19 @@ local AUTO_ACCEPT = (Config.AutoAccept ~= false)
 local POLL_INTERVAL = tonumber(Config.PollInterval) or 5
 local FPS_CAP = tonumber(Config.FpsCap) or 30
 local HOP_COOLDOWN = tonumber(Config.HopCooldown) or 35
+local GIANT_MIN = tonumber(Config.GiantMin) or 0
+local MAX_FRUITS_PER_TRADE = math.max(1, tonumber(Config.MaxFruitsPerTrade) or 8)
 
 if type(setfpscap) == "function" then
 	pcall(setfpscap, FPS_CAP)
+end
+
+local function toLuaStringArray(tbl)
+	local out = {}
+	for _, v in ipairs(tbl) do
+		table.insert(out, string.format("%q", tostring(v)))
+	end
+	return "{ " .. table.concat(out, ", ") .. " }"
 end
 
 -- Simpan state lintas teleport di getgenv() agar tidak reset saat queue_on_teleport jalan
@@ -42,25 +53,29 @@ if queueTeleport and BRIDGE_URL ~= "" then
 getgenv().ReceiverConfig = {
 	BridgeUrl = %q,
 	Webhook = %q,
-	MinPoints = %d,
+	MinPoints = %s,
 	AutoTrade = %s,
 	AllowedSenders = %s,
 	AutoAccept = %s,
-	PollInterval = %d,
-	FpsCap = %d,
-	HopCooldown = %d,
+	PollInterval = %s,
+	FpsCap = %s,
+	HopCooldown = %s,
+	GiantMin = %s,
+	MaxFruitsPerTrade = %s,
 }
 loadstring(game:HttpGet("https://raw.githubusercontent.com/linzzx-Z/chopatree/refs/heads/main/receiver.lua"))()
 ]],
 		BRIDGE_URL,
 		WEBHOOK_URL,
-		MIN_POINTS,
-		HttpService:JSONEncode(AUTO_TRADE),
-		HttpService:JSONEncode(ALLOWED_SENDERS),
+		tostring(MIN_POINTS),
+		toLuaStringArray(AUTO_TRADE),
+		toLuaStringArray(ALLOWED_SENDERS),
 		tostring(AUTO_ACCEPT),
-		POLL_INTERVAL,
-		FPS_CAP,
-		HOP_COOLDOWN
+		tostring(POLL_INTERVAL),
+		tostring(FPS_CAP),
+		tostring(HOP_COOLDOWN),
+		tostring(GIANT_MIN),
+		tostring(MAX_FRUITS_PER_TRADE)
 	)
 	pcall(queueTeleport, bootstrap)
 end
@@ -73,11 +88,29 @@ local activePartnerName = nil
 local lastPoints = 0
 local lastChocolate = 0
 local lastFruitsCount = 0
+local lastFruitsBreakdown = nil
 local sentReady = false
 local teleportBusy = false
 
+-- Lock ke sender selama bridge masih mencatat fruitsCount > 0
+local lockedSenderName = nil
+local postTradeWaitUntil = 0
+local emptyTradeStreak = {}
+local skipSenderUntil = {}
+
 local function nowUnix()
 	return os.time()
+end
+
+local function formatNumber(n)
+	local num = math.floor(tonumber(n) or 0)
+	local sign = num < 0 and "-" or ""
+	local s = tostring(math.abs(num))
+	local formatted = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+	if formatted:sub(1, 1) == "," then
+		formatted = formatted:sub(2)
+	end
+	return sign .. formatted
 end
 
 local function isValidJobId(jid)
@@ -107,6 +140,19 @@ local function markJobAttempted(jid, seconds)
 	end
 end
 
+local function isSenderSkipped(name)
+	local key = string.lower(tostring(name or ""))
+	local exp = skipSenderUntil[key]
+	if not exp then
+		return false
+	end
+	if nowUnix() >= exp then
+		skipSenderUntil[key] = nil
+		return false
+	end
+	return true
+end
+
 local function hasStat(name)
 	if #AUTO_TRADE == 0 then
 		return true
@@ -127,9 +173,26 @@ local function getHolding(attrName)
 	return tonumber(val) or 0
 end
 
-local function countHoldingFruitsByMutation()
-	local counts = { Divine = 0, Astral = 0, Glitch = 0 }
+local function getGiantPercent(inst)
+	local pctStr = string.match(string.lower(inst.Name), "giant%s*%+?%s*(%d+%.?%d*)%%")
+	if pctStr then
+		return tonumber(pctStr) or 0
+	end
+	return 0
+end
+
+local function matchesGiantRule(inst)
+	local pct = getGiantPercent(inst)
+	if GIANT_MIN > 0 then
+		return pct >= GIANT_MIN
+	end
+	return pct > 0
+end
+
+local function countHoldingFruitsSummary()
+	local counts = { Divine = 0, Astral = 0, Glitch = 0, Giant = 0 }
 	local seen = {}
+	local matchedTotal = 0
 	local roots = { LocalPlayer:FindFirstChild("Backpack"), LocalPlayer.Character }
 
 	for _, root in ipairs(roots) do
@@ -139,13 +202,24 @@ local function countHoldingFruitsByMutation()
 					local uid = tostring(item:GetAttribute("Uid") or item:GetDebugId())
 					if not seen[uid] then
 						seen[uid] = true
+						local matched = false
 						local mut = string.lower(tostring(item:GetAttribute("Mutation") or ""))
 						if mut == "divine" then
-							counts.Divine += 1
+							counts.Divine = counts.Divine + 1
+							matched = true
 						elseif mut == "astral" then
-							counts.Astral += 1
+							counts.Astral = counts.Astral + 1
+							matched = true
 						elseif mut == "glitch" then
-							counts.Glitch += 1
+							counts.Glitch = counts.Glitch + 1
+							matched = true
+						end
+						if matchesGiantRule(item) then
+							counts.Giant = counts.Giant + 1
+							matched = true
+						end
+						if matched then
+							matchedTotal = matchedTotal + 1
 						end
 					end
 				end
@@ -153,8 +227,7 @@ local function countHoldingFruitsByMutation()
 		end
 	end
 
-	local total = counts.Divine + counts.Astral + counts.Glitch
-	return counts, total
+	return counts, matchedTotal
 end
 
 local function resolvePlayer(ref)
@@ -226,45 +299,83 @@ local function postReceiverStatus(statusText, targetName)
 	end)
 end
 
-local function sendCombinedWebhook(pts, choc, fruitsCount, senderName)
+local function sendCombinedWebhook(pts, choc, fruitsCount, fruitsBreakdown, senderName)
 	if WEBHOOK_URL == "" or not requestFunc then
 		return
 	end
-	if pts <= 0 and choc <= 0 and fruitsCount <= 0 then
-		return
-	end
 
-	local receivedParts = {}
+	local receivedLines = {}
 	if hasStat("TimePoints") and pts > 0 then
-		table.insert(receivedParts, "TimePoints (x" .. tostring(pts) .. ")")
+		table.insert(receivedLines, "⏱️ TimePoints: **+" .. formatNumber(pts) .. "**")
 	end
 	if hasStat("Chocolate") and choc > 0 then
-		table.insert(receivedParts, "Chocolate (x" .. tostring(choc) .. ")")
+		table.insert(receivedLines, "🍫 Chocolate: **+" .. formatNumber(choc) .. "**")
 	end
 	if hasStat("Fruits") and fruitsCount > 0 then
-		table.insert(receivedParts, "Fruits (x" .. tostring(fruitsCount) .. ")")
+		local line = "🍎 Fruits: **+" .. formatNumber(fruitsCount) .. "**"
+		if type(fruitsBreakdown) == "table" then
+			local parts = {}
+			if fruitsBreakdown.Divine > 0 then table.insert(parts, "Divine: " .. fruitsBreakdown.Divine) end
+			if fruitsBreakdown.Astral > 0 then table.insert(parts, "Astral: " .. fruitsBreakdown.Astral) end
+			if fruitsBreakdown.Glitch > 0 then table.insert(parts, "Glitch: " .. fruitsBreakdown.Glitch) end
+			if fruitsBreakdown.Giant > 0 then table.insert(parts, "Giant: " .. fruitsBreakdown.Giant) end
+			if #parts > 0 then
+				line = line .. " _(" .. table.concat(parts, " • ") .. ")_"
+			end
+		end
+		table.insert(receivedLines, line)
 	end
-	if #receivedParts == 0 then
+
+	if #receivedLines == 0 then
 		return
 	end
 
-	local mutCounts, mutTotal = countHoldingFruitsByMutation()
-	local holdingText = string.format(
-		"Total: %d (Divine: %d | Astral: %d | Glitch: %d)",
-		mutTotal, mutCounts.Divine, mutCounts.Astral, mutCounts.Glitch
+	local mutCounts, mutTotal = countHoldingFruitsSummary()
+	local holdingFruitsText = string.format(
+		"**Total: %s**\n✨ Divine: **%s** • 🌌 Astral: **%s** • ⚡ Glitch: **%s** • 🗿 Giant: **%s**",
+		formatNumber(mutTotal),
+		formatNumber(mutCounts.Divine),
+		formatNumber(mutCounts.Astral),
+		formatNumber(mutCounts.Glitch),
+		formatNumber(mutCounts.Giant)
+	)
+	local balanceText = string.format(
+		"⏱️ TimePoints: **%s** • 🍫 Chocolate: **%s**",
+		formatNumber(getHolding("TimePoints")),
+		formatNumber(getHolding("Chocolate"))
 	)
 
 	local payload = {
 		["embeds"] = {{
-			["title"] = "📥 TRADE RECEIVED!",
-			["color"] = 3066993,
-			["description"] = string.format(
-				"**Sender:** `%s`\n**Receiver:** `%s`\n**Received:** `%s`\n**Now Holding:** `%s`",
-				senderName or "Unknown",
-				LocalPlayer.Name,
-				table.concat(receivedParts, " • "),
-				holdingText
-			),
+			["title"] = "📦 Trade Received",
+			["color"] = 16744192, -- #FF7F00 (Orange)
+			["fields"] = {
+				{
+					["name"] = "Sender",
+					["value"] = "`" .. tostring(senderName or "Unknown") .. "`",
+					["inline"] = true,
+				},
+				{
+					["name"] = "Receiver",
+					["value"] = "`" .. LocalPlayer.Name .. "`",
+					["inline"] = true,
+				},
+				{
+					["name"] = "🎁 Received This Trade",
+					["value"] = table.concat(receivedLines, "\n"),
+					["inline"] = false,
+				},
+				{
+					["name"] = "🎒 Now Holding (Fruits)",
+					["value"] = holdingFruitsText,
+					["inline"] = false,
+				},
+				{
+					["name"] = "💰 Current Balance",
+					["value"] = balanceText,
+					["inline"] = false,
+				},
+			},
 			["footer"] = {
 				["text"] = "Chop a Tree Auto Trade • " .. LocalPlayer.Name,
 			},
@@ -320,7 +431,10 @@ local function fetchEligibleSenders()
 		if type(entry) == "table" and isValidJobId(entry.jobId) then
 			local uname = tostring(entry.username or "")
 			local tp = tonumber(entry.timePoints) or 0
-			if uname ~= "" and tp > MIN_POINTS and isTargetAllowed(uname) then
+			local fruitsCnt = tonumber(entry.fruitsCount) or 0
+			if uname ~= "" and isTargetAllowed(uname) and not isSenderSkipped(uname) and (tp > MIN_POINTS or fruitsCnt > 0) then
+				entry.timePoints = tp
+				entry.fruitsCount = fruitsCnt
 				table.insert(filtered, entry)
 			end
 		end
@@ -464,7 +578,30 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 
 		if pts > 0 then lastPoints = pts end
 		if choc > 0 then lastChocolate = choc end
-		if fruitsCnt > 0 then lastFruitsCount = fruitsCnt end
+		if fruitsCnt > 0 then
+			lastFruitsCount = fruitsCnt
+			local bd = { Divine = 0, Astral = 0, Glitch = 0, Giant = 0 }
+			local readable = 0
+			for _, f in ipairs(theirs.fruits) do
+				if typeof(f) == "Instance" and f:IsA("Tool") then
+					readable = readable + 1
+					local mut = string.lower(tostring(f:GetAttribute("Mutation") or ""))
+					if mut == "divine" then
+						bd.Divine = bd.Divine + 1
+					elseif mut == "astral" then
+						bd.Astral = bd.Astral + 1
+					elseif mut == "glitch" then
+						bd.Glitch = bd.Glitch + 1
+					end
+					if matchesGiantRule(f) then
+						bd.Giant = bd.Giant + 1
+					end
+				end
+			end
+			if readable > 0 then
+				lastFruitsBreakdown = bd
+			end
+		end
 
 		if AUTO_ACCEPT and not data.readyMine and not sentReady then
 			local validOffer = (hasStat("TimePoints") and pts > 0)
@@ -481,21 +618,52 @@ tradeRemote.OnClientEvent:Connect(function(action, data)
 			end
 		end
 	elseif action == "closed" then
-		if activePartner or activePartnerName then
-			local partnerPlayer = resolvePlayer(activePartner)
-			local senderName = (partnerPlayer and partnerPlayer.Name) or activePartnerName or tostring(activePartner)
-			if not partnerPlayer or isTargetAllowed(partnerPlayer) then
-				sendCombinedWebhook(lastPoints, lastChocolate, lastFruitsCount, senderName)
-			end
-		end
+		local snapPartner = activePartner
+		local snapPartnerName = activePartnerName
+		local snapPts = lastPoints
+		local snapChoc = lastChocolate
+		local snapFruits = lastFruitsCount
+		local snapBreakdown = lastFruitsBreakdown
+
 		inTrade = false
 		activePartner = nil
 		activePartnerName = nil
 		lastPoints = 0
 		lastChocolate = 0
 		lastFruitsCount = 0
+		lastFruitsBreakdown = nil
 		sentReady = false
-		postReceiverStatus("Trade finished, checking next", "")
+		postTradeWaitUntil = os.clock() + 2.2
+
+		if snapPartner or snapPartnerName then
+			local partnerPlayer = resolvePlayer(snapPartner)
+			local senderName = (partnerPlayer and partnerPlayer.Name) or snapPartnerName or tostring(snapPartner)
+			if not partnerPlayer or isTargetAllowed(partnerPlayer) then
+				local key = string.lower(senderName)
+				if senderName ~= "" and senderName ~= "nil" then
+					if snapPts == 0 and snapChoc == 0 and snapFruits == 0 then
+						emptyTradeStreak[key] = (emptyTradeStreak[key] or 0) + 1
+						if emptyTradeStreak[key] >= 2 then
+							skipSenderUntil[key] = nowUnix() + 30
+							if lockedSenderName and string.lower(lockedSenderName) == key then
+								lockedSenderName = nil
+							end
+						end
+					else
+						emptyTradeStreak[key] = 0
+						skipSenderUntil[key] = nil
+					end
+				end
+
+				-- Tunggu singkat agar Tool & atribut selesai masuk sebelum kirim 1 webhook gabungan
+				task.spawn(function()
+					task.wait(0.4)
+					sendCombinedWebhook(snapPts, snapChoc, snapFruits, snapBreakdown, senderName)
+				end)
+			end
+		end
+
+		postReceiverStatus("Trade finished, syncing bridge", lockedSenderName or "")
 	end
 end)
 
@@ -517,7 +685,6 @@ local function joinSenderJob(senderEntry)
 		return false
 	end
 
-	-- Hanya join jika JobId berbeda dengan server saat ini
 	if myJobId == targetJobId then
 		return false
 	end
@@ -533,86 +700,5 @@ local function joinSenderJob(senderEntry)
 	teleportBusy = true
 	Runtime.lastTeleportUnix = nowUnix()
 	markJobAttempted(targetJobId, HOP_COOLDOWN)
-	postReceiverStatus("Joining JobId (" .. tostring(senderEntry.timePoints or 0) .. " TP)", senderName)
-
-	local ok = pcall(function()
-		TeleportService:TeleportToPlaceInstance(targetPlaceId, targetJobId, LocalPlayer)
-	end)
-
-	task.delay(10, function()
-		teleportBusy = false
-	end)
-
-	return ok
-end
-
-postReceiverStatus("Auto-started", "")
-
-while true do
-	if not inTrade and not teleportBusy then
-		local myJobId = tostring(game.JobId or "")
-		local candidates = fetchEligibleSenders()
-
-		if #candidates == 0 then
-			postReceiverStatus("Idle (No sender > " .. tostring(MIN_POINTS) .. " TP)", "")
-		else
-			-- 1. Jika Sender target ada di server ini, fokus trade di server ini saja (jangan hop)
-			local localSender = nil
-			local localEntry = nil
-			for _, entry in ipairs(candidates) do
-				local senderName = tostring(entry.username or "")
-				local plr = Players:FindFirstChild(senderName)
-				if plr and plr.Parent and isTargetAllowed(plr) then
-					localSender = plr
-					localEntry = entry
-					break
-				end
-			end
-
-			if localSender and localEntry then
-				local senderName = tostring(localEntry.username or "")
-				postReceiverStatus("Walking to sender (" .. tostring(localEntry.timePoints or 0) .. " TP)", senderName)
-				if walkToPlayer(localSender) and not inTrade then
-					postReceiverStatus("Sending trade request", senderName)
-					sendTradeRequestTo(localSender)
-
-					local waitStart = os.clock()
-					while not inTrade and (os.clock() - waitStart) < 3 do
-						task.wait(0.1)
-					end
-
-					local tradeStart = os.clock()
-					while inTrade and (os.clock() - tradeStart) < 20 do
-						task.wait(0.1)
-					end
-
-					if inTrade and (os.clock() - tradeStart) >= 20 then
-						inTrade = false
-						sentReady = false
-					end
-				end
-			else
-				-- 2. Jika belum ada Sender target di server ini, join ke JobId Sender yang valid
-				if (nowUnix() - (Runtime.lastTeleportUnix or 0)) >= HOP_COOLDOWN and isValidJobId(myJobId) then
-					local joined = false
-					for _, entry in ipairs(candidates) do
-						local targetJobId = tostring(entry.jobId or "")
-						if myJobId ~= targetJobId and not isJobOnCooldown(targetJobId) then
-							if joinSenderJob(entry) then
-								joined = true
-								break
-							end
-						end
-					end
-					if not joined then
-						postReceiverStatus("Waiting sender JobId / cooldown", candidates[1] and tostring(candidates[1].username) or "")
-					end
-				else
-					postReceiverStatus("Staying in server (cooldown)", candidates[1] and tostring(candidates[1].username) or "")
-				end
-			end
-		end
-	end
-
-	task.wait(POLL_INTERVAL)
-end
+	postReceiverStatus(
+		string.format("Joining JobId (%s TP | %d Fruits)", formatNumber(senderEntry.timePoints or 0), tonumber(senderEntry.
