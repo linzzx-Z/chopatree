@@ -1,6 +1,6 @@
 -- ═══════════════════════════════════════════════════
 -- AUTO TRADE SENDER (MAX 6 PLAYERS HOP + STAY + BRIDGE)
--- FRUITS BY MUTATION | PETS REMOVED
+-- FRUITS BY MUTATION & GIANT MIN | PETS REMOVED
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -16,6 +16,7 @@ local PLACE_ID = tonumber(Config.PlaceId) or game.PlaceId
 local ONLY_ACCEPT = Config.OnlyAccept or {}
 local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate", "Fruits" }
 local FRUIT_MUTATION_FILTER = Config.FruitMutationFilter or Config.MutationFilter or { "Astral", "Divine", "Glitch" }
+local GIANT_MIN = tonumber(Config.GiantMin) or 0
 local MAX_PLAYERS = tonumber(Config.MaxPlayers) or 6
 local RESERVED_SLOTS = tonumber(Config.ReservedSlots) or 0
 local HOP_CONFIRM_DELAY = tonumber(Config.HopConfirmDelay) or 2.5
@@ -184,7 +185,15 @@ local function hasReceiverInServer()
 	return false
 end
 
--- ── Scanner Fruits by Mutasi (Backpack Tool: Fruit, Mutation, Uid) ──
+-- ── Scanner Fruits by Mutasi / GiantMin (Backpack Tool Instance) ──
+local function getGiantPercent(inst)
+	local pctStr = string.match(string.lower(inst.Name), "giant%s*%+?%s*(%d+%.?%d*)%%")
+	if pctStr then
+		return tonumber(pctStr) or 0
+	end
+	return 0
+end
+
 local function collectFilteredFruits()
 	local results = {}
 	local seen = {}
@@ -196,13 +205,16 @@ local function collectFilteredFruits()
 
 	for _, item in ipairs(backpack:GetChildren()) do
 		if item:IsA("Tool") and item:GetAttribute("Fruit") ~= nil then
-			local uid = item:GetAttribute("Uid")
 			local mutation = item:GetAttribute("Mutation")
-			if uid ~= nil and tostring(uid) ~= "" and listMatches(FRUIT_MUTATION_FILTER, mutation) then
-				local id = tostring(uid)
-				if not seen[id] then
-					seen[id] = true
-					table.insert(results, id)
+			local matchMut = listMatches(FRUIT_MUTATION_FILTER, mutation)
+			local matchGiant = (GIANT_MIN > 0) and (getGiantPercent(item) >= GIANT_MIN)
+
+			if matchMut or matchGiant then
+				local uid = item:GetAttribute("Uid")
+				local key = (uid ~= nil and tostring(uid) ~= "") and tostring(uid) or item
+				if not seen[key] then
+					seen[key] = true
+					table.insert(results, item)
 				end
 			end
 		end
