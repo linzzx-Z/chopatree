@@ -1,6 +1,6 @@
 -- ═══════════════════════════════════════════════════
 -- AUTO TRADE SENDER (MAX 6 PLAYERS HOP + STAY + BRIDGE)
--- FRUITS BY MUTATION | PETS BY RARITY
+-- FRUITS BY MUTATION
 -- ═══════════════════════════════════════════════════
 
 local Players = game:GetService("Players")
@@ -14,9 +14,8 @@ local Config = getgenv().TradeConfig or {}
 local BRIDGE_URL = Config.BridgeUrl or ""
 local PLACE_ID = tonumber(Config.PlaceId) or game.PlaceId
 local ONLY_ACCEPT = Config.OnlyAccept or {}
-local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate", "Fruits", "Pets" }
+local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate", "Fruits" }
 local FRUIT_MUTATION_FILTER = Config.FruitMutationFilter or Config.MutationFilter or { "Astral", "Divine", "Glitch" }
-local PET_RARITY_FILTER = Config.PetRarityFilter or Config.RarityFilter or { "Astral", "Divine", "Glitch" }
 local MAX_PLAYERS = tonumber(Config.MaxPlayers) or 6
 local RESERVED_SLOTS = tonumber(Config.ReservedSlots) or 0
 local HOP_CONFIRM_DELAY = tonumber(Config.HopConfirmDelay) or 2.5
@@ -185,7 +184,7 @@ local function hasReceiverInServer()
 	return false
 end
 
--- ── Scanner Fruits (Mutation) & Pets (Rarity) ──────
+-- ── Scanner Fruits (Mutation) ──────
 local function getValueChildString(inst, names)
 	for _, n in ipairs(names) do
 		local child = inst:FindFirstChild(n)
@@ -225,7 +224,7 @@ local function extractItemId(inst)
 	return inst.Name
 end
 
-local function collectFilteredItems(category)
+local function collectFilteredFruits()
 	local results = {}
 	local seen = {}
 
@@ -234,37 +233,42 @@ local function collectFilteredItems(category)
 	if backpack then table.insert(containers, backpack) end
 	if LocalPlayer.Character then table.insert(containers, LocalPlayer.Character) end
 
-	for _, folderName in ipairs(category == "fruits" and { "Fruits", "FruitInventory", "Inventory" } or { "Pets", "PetInventory", "Inventory" }) do
+	for _, folderName in ipairs({ "Fruits", "FruitInventory", "Inventory" }) do
 		local f = LocalPlayer:FindFirstChild(folderName)
 		if f then table.insert(containers, f) end
 	end
 
-	local filterList = (category == "fruits") and FRUIT_MUTATION_FILTER or PET_RARITY_FILTER
-	local metaKeys = (category == "fruits")
-		and { "Mutation", "Mutations", "Variant", "Trait" }
-		or { "Rarity", "Tier", "Rank" }
-
 	for _, root in ipairs(containers) do
 		for _, item in ipairs(root:GetDescendants()) do
-			local isCandidate = false
-			if item:IsA("Tool") or item:IsA("Folder") or item:IsA("Configuration") or item:IsA("StringValue") then
-				local lowerName = string.lower(item.Name)
-				local itemType = string.lower(tostring(item:GetAttribute("Type") or item:GetAttribute("Category") or ""))
-				if category == "fruits" then
+			if item:IsA("Tool") then
+				-- Fruit asli: Tool punya attribute "Fruit" (nama spesies) & "Mutation".
+				-- Nama Tool-nya sendiri bisa "Volcanic Coral Kiwi" (gak mengandung kata "fruit"),
+				-- jadi deteksi lewat attribute "Fruit", bukan nama/Type.
+				local fruitSpecies = item:GetAttribute("Fruit")
+				local isCandidate = fruitSpecies ~= nil
+				if not isCandidate then
+					-- fallback lama, jaga-jaga kalau game lain beda struktur
+					local lowerName = string.lower(item.Name)
+					local itemType = string.lower(tostring(item:GetAttribute("Type") or item:GetAttribute("Category") or ""))
 					isCandidate = (itemType == "fruit" or itemType == "fruits" or root.Name == "Fruits" or string.find(lowerName, "fruit", 1, true) ~= nil)
-				else
-					isCandidate = (itemType == "pet" or itemType == "pets" or root.Name == "Pets" or string.find(lowerName, "pet", 1, true) ~= nil)
 				end
-			end
 
-			if isCandidate then
-				local metaVal = getItemMeta(item, metaKeys)
-				if listMatches(filterList, metaVal) then
-					local id = extractItemId(item)
-					local key = string.lower(id .. "|" .. metaVal)
-					if not seen[key] then
-						seen[key] = true
-						table.insert(results, id)
+				if isCandidate then
+					local mutation = tostring(item:GetAttribute("Mutation") or "")
+					if listMatches(FRUIT_MUTATION_FILTER, mutation) then
+						local id = tostring(
+							item:GetAttribute("Uid")
+								or item:GetAttribute("UUID")
+								or item:GetAttribute("Id")
+								or item:GetAttribute("ID")
+								or item:GetAttribute("Guid")
+								or item.Name
+						)
+						local key = string.lower(id .. "|" .. mutation)
+						if not seen[key] then
+							seen[key] = true
+							table.insert(results, id)
+						end
 					end
 				end
 			end
@@ -363,15 +367,14 @@ local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remo
 local function pushOfferAndReady()
 	local ptsVal = hasStat("TimePoints") and getAttrNum("TimePoints") or 0
 	local chocVal = hasStat("Chocolate") and getAttrNum("Chocolate") or 0
-	local fruitsList = hasStat("Fruits") and collectFilteredItems("fruits") or {}
-	local petsList = hasStat("Pets") and collectFilteredItems("pets") or {}
+	local fruitsList = hasStat("Fruits") and collectFilteredFruits() or {}
 
-	if ptsVal <= 0 and chocVal <= 0 and #fruitsList == 0 and #petsList == 0 then
+	if ptsVal <= 0 and chocVal <= 0 and #fruitsList == 0 then
 		return
 	end
 
 	local payload = {
-		pets = petsList,
+		pets = {},
 		chocolate = chocVal,
 		fruits = fruitsList,
 		points = ptsVal,
@@ -394,7 +397,7 @@ local function pushOfferAndReady()
 				chocolate = chocVal,
 				points = ptsVal,
 				fruits = fruitsList,
-				pets = petsList,
+				pets = {},
 			})
 		end)
 	end
