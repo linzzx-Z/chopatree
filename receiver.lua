@@ -31,7 +31,7 @@ local Config = getgenv().ReceiverConfig or {}
 
 local BRIDGE_URL = Config.BridgeUrl or ""
 local WEBHOOK_URL = Config.Webhook or ""
-local MIN_POINTS = tonumber(Config.MinPoints) or 100
+local MIN_POINTS = tonumber(Config.MinPoints) or 1
 local AUTO_TRADE = Config.AutoTrade or { "TimePoints", "Chocolate", "Fruits" }
 local ALLOWED_SENDERS = Config.AllowedSenders or {}
 local AUTO_ACCEPT = (Config.AutoAccept ~= false)
