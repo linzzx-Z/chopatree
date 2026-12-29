@@ -21,6 +21,76 @@ local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
+-- ═══════════════════════════════════════════════════
+-- CONFIG BOT TOKO — edit 2 baris di bawah ini
+-- Cloud phone: pakai URL https dari cloudflared (JANGAN IP lokal)
+-- Bisa juga diisi dari loader lewat getgenv().TOKO_URL / getgenv().TOKO_KEY
+-- ═══════════════════════════════════════════════════
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+local TOKO_URL = ENV.TOKO_URL or "http://192.168.1.10:8081"
+local TOKO_KEY = ENV.TOKO_KEY or "isi_sama_dengan_API_KEY"
+local AUTO_ORDER_DEFAULT = true
+
+local STORE_URL = tostring(TOKO_URL or ""):gsub("%s+", ""):gsub("/+$", "")
+local STORE_KEY = tostring(TOKO_KEY or ""):gsub("%s+", "")
+local send = request or http_request or (syn and syn.request) or (fluxus and fluxus.request) or (http and http.request)
+
+local function storeConfigError()
+	if type(send) ~= "function" then
+		return "Executor tidak mendukung HTTP request"
+	end
+	if STORE_URL == "" or STORE_URL == "..." then
+		return "Isi TOKO_URL di config atas"
+	end
+	if STORE_KEY == "" or STORE_KEY == "isi_sama_dengan_API_KEY" then
+		return "Isi TOKO_KEY di config atas"
+	end
+	return nil
+end
+
+local function storeCall(action, data)
+	data = data or {}
+	data.account = LocalPlayer.Name
+	local ok, res = pcall(send, {
+		Url = STORE_URL .. "/api/" .. action,
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json", ["X-Key"] = STORE_KEY },
+		Body = HttpService:JSONEncode(data),
+	})
+	if not ok or not res then
+		warn("[BuyerTrade] Toko gagal:", action, ok and "no response" or res)
+		return nil
+	end
+	local httpCode = res.StatusCode or res.statusCode or res.status or 0
+	if httpCode ~= 200 then
+		warn("[BuyerTrade] Toko gagal:", action, httpCode)
+		return nil
+	end
+	local okDecode, body = pcall(function()
+		return HttpService:JSONDecode(res.Body or res.body or "")
+	end)
+	if not okDecode or type(body) ~= "table" then return nil end
+	return body
+end
+
+local Service = {}
+function Service.getOrder()
+	local res = storeCall("order")
+	if res and type(res.order) == "table" then return res.order end
+	return nil
+end
+function Service.track(stats) return storeCall("track", { stats = stats }) end
+function Service.inventory(items) return storeCall("inventory", { items = items }) end
+function Service.done(code)
+	for _ = 1, 5 do
+		if storeCall("done", { code = code }) then return true end
+		task.wait(3)
+	end
+	return false
+end
+function Service.fail(code, reason) return storeCall("fail", { code = code, reason = reason }) end
+function Service.finish(reason) return storeCall("finish", { reason = reason }) end
+
 -- ── Konstanta (sama persis dengan versi verified) ────────────────
 local GUI_NAME = "AutoTradeBuyerGlassGUI"
 local FOLDER_NAME = "LINZZX_Trade"
@@ -295,6 +365,7 @@ local Config = {
 	accountLabel = "",
 	theme = "white", -- "white" | "dark"
 	guiScale = 1.0,
+	autoOrder = AUTO_ORDER_DEFAULT, -- auto ambil order dari bot toko (config atas)
 }
 
 local History = {} -- array of records (index 1 = newest)
@@ -336,6 +407,7 @@ local function loadConfig()
 	if data.webhookMode == "batch" or data.webhookMode == "order" then Config.webhookMode = data.webhookMode end
 	if type(data.accountLabel) == "string" then Config.accountLabel = data.accountLabel end
 	if data.theme == "dark" or data.theme == "white" then Config.theme = data.theme end
+	if type(data.autoOrder) == "boolean" then Config.autoOrder = data.autoOrder end
 	if tonumber(data.guiScale) then
 		Config.guiScale = math.clamp(tonumber(data.guiScale), 0.72, 1.75)
 		Runtime.guiScale = Config.guiScale
@@ -411,6 +483,8 @@ local App = {
 	statusKind = "idle", -- idle | active | warn | error | done
 	webhookStatus = "Belum dites",
 	webhookStatusKind = "idle",
+	autoStatusText = "Menunggu order...",
+	autoStatusKind = "idle",
 }
 
 local UI = {
@@ -2649,37 +2723,53 @@ table.insert(Runtime.connections, tradeRemote.OnClientEvent:Connect(function(act
 end))
 
 -- ── Main Order Loop ──────────────────────────────────────────────
-local function startOrder()
-	refreshData()
-	rebuildPlayerListUI()
-	rebuildMutationListUI()
+local function startOrder(autoCfg)
+	local buyerPlr, targetTP, targetChoc, fruitQueue, keyToMutKey, keyToMutLabel
 
-	local eval = evaluateInputs()
-	if not eval.ok then
-		updatePreviewAndControls()
-		setStatus(eval.err, "error")
-		return
-	end
+	if autoCfg then
+		-- Order otomatis dari bot toko (buyer & item sudah ditentukan)
+		buyerPlr = autoCfg.buyer
+		targetTP = autoCfg.tp or 0
+		targetChoc = autoCfg.choc or 0
+		fruitQueue = autoCfg.fruitQueue or {}
+		keyToMutKey = autoCfg.keyToMutKey or {}
+		keyToMutLabel = autoCfg.keyToMutLabel or {}
+	else
+		refreshData()
+		rebuildPlayerListUI()
+		rebuildMutationListUI()
 
-	local fruitQueue, keyToMutKey, keyToMutLabel = {}, {}, {}
-	if eval.fruits > 0 then
-		local q, kMut, kLbl, err = collectBackpackCandidatesByMut(eval.mutQtyMap, App.giantOnly, getMinGiantNum())
-		if not q then
-			setStatus(err or "Fruit Backpack kurang", "error")
+		local eval = evaluateInputs()
+		if not eval.ok then
 			updatePreviewAndControls()
+			setStatus(eval.err, "error")
 			return
 		end
-		fruitQueue = q
-		keyToMutKey = kMut
-		keyToMutLabel = kLbl
+
+		buyerPlr = eval.buyerPlr
+		targetTP = eval.tp
+		targetChoc = eval.choc
+
+		fruitQueue, keyToMutKey, keyToMutLabel = {}, {}, {}
+		if eval.fruits > 0 then
+			local q, kMut, kLbl, err = collectBackpackCandidatesByMut(eval.mutQtyMap, App.giantOnly, getMinGiantNum())
+			if not q then
+				setStatus(err or "Fruit Backpack kurang", "error")
+				updatePreviewAndControls()
+				return
+			end
+			fruitQueue = q
+			keyToMutKey = kMut
+			keyToMutLabel = kLbl
+		end
 	end
 
-	App.order = {
-		buyerUserId = eval.buyerPlr.UserId,
-		buyerName = eval.buyerPlr.Name,
-		targetTP = eval.tp,
-		targetChoc = eval.choc,
-		targetFruits = eval.fruits,
+	local orderState = {
+		buyerUserId = buyerPlr.UserId,
+		buyerName = buyerPlr.Name,
+		targetTP = targetTP,
+		targetChoc = targetChoc,
+		targetFruits = #fruitQueue,
 		startTP = getAttrNum("TimePoints"),
 		startChoc = getAttrNum("Chocolate"),
 		fruitQueue = fruitQueue,
@@ -2694,10 +2784,11 @@ local function startOrder()
 		batchCounter = 0,
 		retryCount = 0,
 	}
+	App.order = orderState
 	App.batch = nil
 	App.running = true
 	updatePreviewAndControls()
-	setStatus("Memulai trade ke " .. eval.buyerPlr.Name .. "...", "active")
+	setStatus("Memulai trade ke " .. buyerPlr.Name .. "...", "active")
 
 	task.spawn(function()
 		while App.running and App.order and isAlive() do
@@ -2791,7 +2882,310 @@ local function startOrder()
 			end
 		end
 	end)
+	return orderState
 end
+
+-- ── Auto Order dari Bot Toko (LinzzService) ──────────────────────
+local AUTO_POLL_INTERVAL = 5       -- detik, cek order baru ke bot toko
+local AUTO_INVENTORY_INTERVAL = 30 -- detik, lapor stok (wajib < 60 detik)
+local AUTO_BUYER_WAIT = 180        -- detik, nunggu buyer masuk server
+local TP_PRODUCT_NAMES = { timepoints = true, timepoint = true, tp = true, points = true }
+local CHOCO_PRODUCT_NAMES = { chocolate = true, choco = true, choc = true }
+
+local function autoSetStatus(text, kind)
+	App.autoStatusText = tostring(text or "")
+	App.autoStatusKind = kind or "idle"
+	if UI.autoStatusLbl then
+		local P = pal()
+		UI.autoStatusLbl.Text = App.autoStatusText
+		if App.autoStatusKind == "error" then
+			UI.autoStatusLbl.TextColor3 = P.statusError
+		elseif App.autoStatusKind == "warn" then
+			UI.autoStatusLbl.TextColor3 = P.statusWarn
+		elseif App.autoStatusKind == "done" then
+			UI.autoStatusLbl.TextColor3 = P.statusDone
+		elseif App.autoStatusKind == "active" then
+			UI.autoStatusLbl.TextColor3 = P.statusActive
+		else
+			UI.autoStatusLbl.TextColor3 = P.textMuted
+		end
+	end
+end
+
+local function collectInventoryItems()
+	local counts = {}
+	local order = {}
+	local function add(name, count)
+		name = trimStr(name)
+		if name ~= "" and count and count > 0 then
+			local low = string.lower(name)
+			if not counts[low] then
+				counts[low] = { name = name, count = 0 }
+				table.insert(order, low)
+			end
+			counts[low].count = counts[low].count + count
+		end
+	end
+
+	add("TimePoints", getAttrNum("TimePoints"))
+	add("Chocolate", getAttrNum("Chocolate"))
+
+	local seen = {}
+	local function scan(root)
+		if not root then return end
+		for _, item in ipairs(root:GetChildren()) do
+			if isFruitTool(item) then
+				local key = getFruitKey(item)
+				if not seen[key] then
+					seen[key] = true
+					local _, mutLabel = getFruitMutInfo(item)
+					local fruitName = tostring(item.Name or "")
+					add(mutLabel, 1)
+					if trimLower(fruitName) ~= trimLower(mutLabel) then
+						add(fruitName, 1)
+					end
+				end
+			end
+		end
+	end
+	scan(LocalPlayer:FindFirstChild("Backpack"))
+	scan(LocalPlayer.Character)
+
+	local items = {}
+	for _, low in ipairs(order) do
+		local e = counts[low]
+		if e and e.count > 0 then
+			items[#items + 1] = { name = e.name, count = e.count }
+		end
+	end
+	return items
+end
+
+local function parseOrderItems(items)
+	if type(items) ~= "table" then
+		return nil, nil, nil, "Format item order tidak valid"
+	end
+	local tp, choc, specs = 0, 0, {}
+	for _, it in ipairs(items) do
+		if type(it) == "table" then
+			local name = trimStr(it.name or it.product or "")
+			local count = math.floor(tonumber(it.count or it.qty or 0) or 0)
+			if name ~= "" and count > 0 then
+				local low = trimLower(name)
+				local compactLow = string.gsub(low, "[%s_%-]", "")
+				if TP_PRODUCT_NAMES[low] or TP_PRODUCT_NAMES[compactLow] then
+					tp = tp + count
+				elseif CHOCO_PRODUCT_NAMES[low] or CHOCO_PRODUCT_NAMES[compactLow] then
+					choc = choc + count
+				else
+					specs[#specs + 1] = { name = name, count = count }
+				end
+			end
+		end
+	end
+	if tp <= 0 and choc <= 0 and #specs == 0 then
+		return nil, nil, nil, "Order tidak berisi item"
+	end
+	return tp, choc, specs, nil
+end
+
+local function splitFruitSpec(raw)
+	local s = trimStr(raw)
+	local sepPos = string.find(s, "|", 1, true)
+	if not sepPos then sepPos = string.find(s, ":", 1, true) end
+	if sepPos then
+		return trimStr(s:sub(1, sepPos - 1)), trimStr(s:sub(sepPos + 1))
+	end
+	return s, nil
+end
+
+local function collectFruitsForOrder(specs)
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	local pool = {}
+	local seen = {}
+	if bp then
+		for _, item in ipairs(bp:GetChildren()) do
+			if isFruitTool(item) then
+				local key = getFruitKey(item)
+				if not seen[key] then
+					seen[key] = true
+					local mutKey, mutLabel = getFruitMutInfo(item)
+					pool[#pool + 1] = {
+						key = key,
+						nameLow = trimLower(item.Name),
+						mutKeyLow = trimLower(mutKey),
+						mutLabelLow = trimLower(mutLabel),
+						mutKey = mutKey,
+						mutLabel = mutLabel,
+					}
+				end
+			end
+		end
+	end
+	table.sort(pool, function(a, b)
+		if a.nameLow ~= b.nameLow then return a.nameLow < b.nameLow end
+		if a.mutKeyLow ~= b.mutKeyLow then return a.mutKeyLow < b.mutKeyLow end
+		return a.key < b.key
+	end)
+
+	local used = {}
+	local queue, keyToMutKey, keyToMutLabel = {}, {}, {}
+	local function matches(entry, fruitNeed, mutNeed)
+		local fruitLow = trimLower(fruitNeed)
+		local mutLow = trimLower(mutNeed)
+		if mutNeed ~= nil and mutNeed ~= "" then
+			local nameOk = (fruitLow == "" or fruitLow == "*" or entry.nameLow == fruitLow)
+			local mutOk = (mutLow == "*" or entry.mutKeyLow == mutLow or entry.mutLabelLow == mutLow)
+			return nameOk and mutOk
+		end
+		return entry.nameLow == fruitLow or entry.mutKeyLow == fruitLow or entry.mutLabelLow == fruitLow
+	end
+
+	for _, spec in ipairs(specs) do
+		local fruitNeed, mutNeed = splitFruitSpec(spec.name)
+		local found = 0
+		for _, entry in ipairs(pool) do
+			if found >= spec.count then break end
+			if not used[entry.key] and matches(entry, fruitNeed, mutNeed) then
+				used[entry.key] = true
+				found = found + 1
+				queue[#queue + 1] = entry.key
+				keyToMutKey[entry.key] = entry.mutKey
+				keyToMutLabel[entry.key] = entry.mutLabel
+			end
+		end
+		if found < spec.count then
+			return nil, nil, nil, string.format("Stok %s kurang (%d < %d)", tostring(spec.name), found, spec.count)
+		end
+	end
+	return queue, keyToMutKey, keyToMutLabel, nil
+end
+
+local function startAutoOrder(order, buyer)
+	local tp, choc, specs, err = parseOrderItems(order.items)
+	if err then return nil, err end
+	local curTP = getAttrNum("TimePoints")
+	local curChoc = getAttrNum("Chocolate")
+	if tp > curTP then
+		return nil, string.format("Stok TP kurang (%s < %s)", formatInt(curTP), formatInt(tp))
+	end
+	if choc > curChoc then
+		return nil, string.format("Stok Choc kurang (%s < %s)", formatInt(curChoc), formatInt(choc))
+	end
+	local fruitQueue, keyToMutKey, keyToMutLabel = {}, {}, {}
+	if #specs > 0 then
+		local q, kMut, kLbl, ferr = collectFruitsForOrder(specs)
+		if not q then return nil, ferr end
+		fruitQueue, keyToMutKey, keyToMutLabel = q, kMut, kLbl
+	end
+	local state = startOrder({
+		buyer = buyer,
+		tp = tp,
+		choc = choc,
+		fruitQueue = fruitQueue,
+		keyToMutKey = keyToMutKey,
+		keyToMutLabel = keyToMutLabel,
+	})
+	return state, nil
+end
+
+local function watchAutoOrder(order, state)
+	local code = tostring(order.code)
+	while isAlive() and (App.running or App.inTrade or App.verifying) do
+		if Service then
+			Service.track({
+				Status = "trading " .. code,
+				Progress = string.format("%s/%s TP | %s/%s Ch | %d/%d Fr",
+					formatInt(state.deliveredTP), formatInt(state.targetTP),
+					formatInt(state.deliveredChoc), formatInt(state.targetChoc),
+					state.deliveredFruits, state.targetFruits),
+			})
+		end
+		task.wait(2)
+	end
+	local deliveredEnough = state.deliveredTP >= state.targetTP
+		and state.deliveredChoc >= state.targetChoc
+		and state.deliveredFruits >= state.targetFruits
+	if deliveredEnough then
+		local okDone = Service and Service.done(code)
+		autoSetStatus(okDone and ("Selesai " .. code) or ("Done gagal dilapor " .. code), okDone and "done" or "error")
+	else
+		local reason = App.statusText or "trade gagal"
+		if Service then Service.fail(code, reason) end
+		autoSetStatus("Gagal " .. code .. ": " .. tostring(reason), "error")
+	end
+	if Service then Service.track({ Status = "idle" }) end
+end
+
+local autoWatchActive = false
+
+task.spawn(function()
+	local lastInvAt = -999
+	local lastPollAt = -999
+	local pending = nil
+	while isAlive() do
+		local now = os.clock()
+		if not Config.autoOrder then
+			pending = nil
+			autoSetStatus("Auto order mati", "idle")
+		elseif storeConfigError() then
+			pending = nil
+			autoSetStatus(storeConfigError(), "error")
+		else
+			if (now - lastInvAt) >= AUTO_INVENTORY_INTERVAL then
+				lastInvAt = now
+				task.spawn(function()
+					Service.inventory(collectInventoryItems())
+				end)
+			end
+
+			if pending then
+				local ord = pending.order
+				local buyer = resolvePlayer(ord.roblox)
+				if buyer and buyer == LocalPlayer then
+					Service.fail(tostring(ord.code), "buyer adalah akun bot sendiri")
+					autoSetStatus("Gagal: buyer akun sendiri", "error")
+					pending = nil
+				elseif buyer and buyer.Parent then
+					local state, err = startAutoOrder(ord, buyer)
+					pending = nil
+					if state then
+						autoWatchActive = true
+						autoSetStatus("Trading " .. tostring(ord.code) .. " ke " .. buyer.Name, "active")
+						task.spawn(function()
+							watchAutoOrder(ord, state)
+							autoWatchActive = false
+						end)
+					else
+						Service.fail(tostring(ord.code), tostring(err))
+						autoSetStatus("Gagal " .. tostring(ord.code) .. ": " .. tostring(err), "error")
+					end
+				elseif (now - pending.startedAt) >= AUTO_BUYER_WAIT then
+					Service.fail(tostring(ord.code), "buyer tidak ada di server: " .. tostring(ord.roblox))
+					autoSetStatus("Buyer " .. tostring(ord.roblox) .. " tidak masuk server", "error")
+					pending = nil
+				else
+					local sisa = math.max(0, math.ceil(AUTO_BUYER_WAIT - (now - pending.startedAt)))
+					autoSetStatus(string.format("Menunggu buyer %s masuk server (%ds)", tostring(ord.roblox), sisa), "warn")
+				end
+			elseif not autoWatchActive and not App.running and not App.inTrade and not App.verifying then
+				if (now - lastPollAt) >= AUTO_POLL_INTERVAL then
+					lastPollAt = now
+					local order = Service.getOrder()
+					if type(order) == "table" and order.code ~= nil then
+						pending = { order = order, startedAt = os.clock() }
+						autoSetStatus("Order masuk: " .. tostring(order.code), "active")
+					else
+						autoSetStatus("Menunggu order...", "idle")
+					end
+				end
+			elseif App.running and not autoWatchActive then
+				autoSetStatus("Manual trade berjalan...", "active")
+			end
+		end
+		task.wait(1)
+	end
+end)
 
 -- ── GUI Builder (Glassmorphism White/Dark + 3 Tabs) ──────────────
 local createGui
@@ -3369,21 +3763,44 @@ local function buildWebhookTab(parent)
 		setWebhookStatus(ok and "Link Discord disalin ke clipboard!" or "Executor tidak mendukung clipboard", ok and "done" or "error")
 	end)
 
-	-- Note Card
-	local nCard = makeGlassCard(parent, 344, 58)
-	local nLbl = Instance.new("TextLabel")
-	nLbl.Size = UDim2.new(1, -16, 1, -12)
-	nLbl.Position = UDim2.fromOffset(8, 6)
-	nLbl.BackgroundTransparency = 1
-	nLbl.Font = Enum.Font.Gotham
-	nLbl.Text = "Embed oranye (#FF7F00) berisi rincian item, perubahan saldo, dan now holding dalam satu pesan. Config & riwayat tersimpan di folder LINZZX_Trade."
-	nLbl.TextColor3 = P.textMuted
-	nLbl.TextSize = 9
-	nLbl.TextWrapped = true
-	nLbl.TextXAlignment = Enum.TextXAlignment.Left
-	nLbl.TextYAlignment = Enum.TextYAlignment.Center
-	nLbl.ZIndex = 3
-	nLbl.Parent = nCard
+	-- Auto Order Card (order dari bot toko via LinzzService)
+	makeSectionLabel(parent, "AUTO ORDER TOKO", 344, 0.6)
+	local autoCard = makeGlassCard(parent, 360, 42)
+	local autoToggleBtn = Instance.new("TextButton")
+	autoToggleBtn.Size = UDim2.new(0.46, -10, 0, 26)
+	autoToggleBtn.Position = UDim2.fromOffset(8, 8)
+	autoToggleBtn.ZIndex = 4
+	makeCorner(autoToggleBtn, 7)
+	styleGlassButton(autoToggleBtn, Config.autoOrder and "blue" or "neutral", Config.autoOrder and "AUTO: ON" or "AUTO: OFF", 9)
+	autoToggleBtn.Parent = autoCard
+
+	local autoLbl = Instance.new("TextLabel")
+	autoLbl.Size = UDim2.new(0.54, -8, 1, -8)
+	autoLbl.Position = UDim2.new(0.46, 2, 0, 4)
+	autoLbl.BackgroundTransparency = 1
+	autoLbl.Font = Enum.Font.GothamMedium
+	autoLbl.Text = App.autoStatusText
+	autoLbl.TextColor3 = P.textMuted
+	autoLbl.TextSize = 9
+	autoLbl.TextWrapped = true
+	autoLbl.TextXAlignment = Enum.TextXAlignment.Left
+	autoLbl.ZIndex = 3
+	autoLbl.Parent = autoCard
+	UI.autoStatusLbl = autoLbl
+	autoSetStatus(App.autoStatusText, App.autoStatusKind)
+
+	autoToggleBtn.MouseButton1Click:Connect(function()
+		Config.autoOrder = not Config.autoOrder
+		saveConfig()
+		styleGlassButton(autoToggleBtn, Config.autoOrder and "blue" or "neutral", Config.autoOrder and "AUTO: ON" or "AUTO: OFF", 9)
+		if not Config.autoOrder then
+			autoSetStatus("Auto order mati", "idle")
+		elseif storeConfigError() then
+			autoSetStatus(storeConfigError(), "error")
+		else
+			autoSetStatus("Menunggu order...", "active")
+		end
+	end)
 end
 
 local function buildHistoryTab(parent)
