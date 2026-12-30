@@ -114,6 +114,8 @@ local VERIFY_MAX_SECONDS = 4.4
 local MOUNT_NUDGE_Y = 24
 local POPUP_CLICK_COOLDOWN = 0.8
 local ACCEPT_COOLDOWN = 0.7
+-- Debug log trade (set getgenv().TRADE_DEBUG = true di loader untuk log detail tiap batch/state)
+local TRADE_DEBUG = ENV.TRADE_DEBUG == true
 
 -- ── Anti-dobel eksekusi ──────────────────────────────────────────
 getgenv()._BuyerTradeRuntime = getgenv()._BuyerTradeRuntime or {
@@ -307,15 +309,28 @@ end
 
 local function getPetCanonicalName(raw)
 	if raw == nil then return nil end
-	return PET_CANONICAL[compactProductKey(raw)]
+	local key = compactProductKey(tostring(raw))
+	if key == "" then return nil end
+	if PET_CANONICAL[key] then return PET_CANONICAL[key] end
+	for compactKey, canon in pairs(PET_CANONICAL) do
+		if #compactKey >= 4 and string.find(key, compactKey, 1, true) then
+			return canon
+		end
+	end
+	return nil
+end
+
+local PET_ATTR_NAMES = { "Species", "Pet", "PetName", "PetType", "PetSpecies", "PetId", "Type", "DisplayName", "Name" }
+
+local function isNonFruitTool(item)
+	return typeof(item) == "Instance" and item:IsA("Tool") and not isFruitTool(item) and item:GetAttribute("Fruit") == nil
 end
 
 local function getPetName(item)
-	if typeof(item) ~= "Instance" or not item:IsA("Tool") then return nil end
-	if isFruitTool(item) then return nil end
+	if not isNonFruitTool(item) then return nil end
 	local canon = getPetCanonicalName(item.Name)
 	if canon then return canon end
-	for _, attrName in ipairs({ "Species", "Pet", "PetName" }) do
+	for _, attrName in ipairs(PET_ATTR_NAMES) do
 		local val = item:GetAttribute(attrName)
 		if val ~= nil then
 			canon = getPetCanonicalName(val)
@@ -323,6 +338,105 @@ local function getPetName(item)
 		end
 	end
 	return nil
+end
+
+-- Cocokkan tool non-fruit di Backpack dengan nama pet yang diminta order.
+-- Toleran terhadap nama tool yang ada tambahan (mis. "Giant Crystal Fox") atau nama di atribut.
+local function petMatchesSpec(item, specName)
+	if not isNonFruitTool(item) then return false end
+	local needKey = compactProductKey(tostring(specName or ""))
+	if needKey == "" then return false end
+	local candidates = { item.Name, item.ToolTip }
+	for _, attrName in ipairs(PET_ATTR_NAMES) do
+		local val = item:GetAttribute(attrName)
+		if type(val) == "string" or type(val) == "number" then
+			candidates[#candidates + 1] = tostring(val)
+		end
+	end
+	for _, cand in ipairs(candidates) do
+		if cand ~= nil and tostring(cand) ~= "" then
+			local ck = compactProductKey(tostring(cand))
+			if ck == needKey or string.find(ck, needKey, 1, true) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- Debug logger: detail instance/attribute dan state trade untuk diagnosis pet.
+local function describeInstShort(inst, maxAttrs)
+	if typeof(inst) ~= "Instance" then return tostring(inst) end
+	local parts = {}
+	local ok, attrs = pcall(function() return inst:GetAttributes() end)
+	if ok and type(attrs) == "table" then
+		for k, v in pairs(attrs) do
+			local val
+			if type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
+				val = tostring(v)
+			else
+				val = "<" .. typeof(v) .. ">"
+			end
+			parts[#parts + 1] = tostring(k) .. "=" .. val
+			if maxAttrs and #parts >= maxAttrs then break end
+		end
+	end
+	table.sort(parts)
+	local tip = ""
+	if inst:IsA("Tool") then tip = " tip=" .. tostring(inst.ToolTip) end
+	return string.format("%s[%s]%s attrs={%s}", tostring(inst.Name), tostring(inst.ClassName), tip, table.concat(parts, ","))
+end
+
+local function logBackpackPets(tag)
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	if not bp then
+		warn("[BuyerTrade][PET] " .. tostring(tag) .. " Backpack=nil")
+		return
+	end
+	local n, lines = 0, {}
+	for _, item in ipairs(bp:GetChildren()) do
+		if isNonFruitTool(item) then
+			n = n + 1
+			if #lines < 25 then
+				lines[#lines + 1] = describeInstShort(item, 12)
+			end
+		end
+	end
+	warn(string.format("[BuyerTrade][PET] %s Backpack non-fruit=%d: %s", tostring(tag), n, table.concat(lines, " | ")))
+end
+
+local function summarizeTradeState(data)
+	if type(data) ~= "table" then return tostring(data) end
+	local out = {}
+	for k, v in pairs(data) do
+		if type(v) == "table" then
+			local inner = {}
+			for kk, vv in pairs(v) do
+				if type(vv) == "table" then
+					local items = {}
+					for k3, v3 in pairs(vv) do
+						if #items < 8 then
+							local label = typeof(v3) == "Instance" and tostring(v3.Name) or tostring(v3)
+							items[#items + 1] = tostring(k3) .. ":" .. label
+						end
+					end
+					inner[#inner + 1] = tostring(kk) .. "=[" .. table.concat(items, ",") .. "; n=" .. tostring(countTableEntries(vv)) .. "]"
+				elseif typeof(vv) == "Instance" then
+					inner[#inner + 1] = tostring(kk) .. "=" .. tostring(vv.Name)
+				else
+					inner[#inner + 1] = tostring(kk) .. "=" .. tostring(vv)
+				end
+			end
+			table.sort(inner)
+			out[#out + 1] = tostring(k) .. "{" .. table.concat(inner, ",") .. "}"
+		elseif typeof(v) == "Instance" then
+			out[#out + 1] = tostring(k) .. "=" .. tostring(v.Name)
+		else
+			out[#out + 1] = tostring(k) .. "=" .. tostring(v)
+		end
+	end
+	table.sort(out)
+	return table.concat(out, " ; ")
 end
 
 local function isToolStillHeld(key)
@@ -2255,7 +2369,7 @@ local function createNextBatch()
 		local bpPets = {}
 		if bp then
 			for _, item in ipairs(bp:GetChildren()) do
-				if getPetName(item) then
+				if isNonFruitTool(item) then
 					local key = getFruitKey(item)
 					if not bpPets[key] then
 						bpPets[key] = item
@@ -2276,7 +2390,14 @@ local function createNextBatch()
 			end
 		end
 		if #petInsts < pickPets then
+			logBackpackPets("shortage")
 			return nil, string.format("Pet di Backpack kurang (%d/%d) - pindahkan pet dari Pen ke Backpack", #petInsts, pickPets)
+		end
+		if TRADE_DEBUG then
+			warn(string.format("[BuyerTrade][DEBUG] batch=%d pickPets=%d keys=%s", o.batchCounter + 1, #petInsts, table.concat(petKeys, ",")))
+			for _, inst in ipairs(petInsts) do
+				warn("[BuyerTrade][DEBUG]   pet: " .. describeInstShort(inst, 20))
+			end
 		end
 	end
 
@@ -2359,6 +2480,9 @@ local function pushBatchOfferAndReady(stateData)
 			return
 		end
 
+		if petCount > 0 or TRADE_DEBUG then
+			warn(string.format("[BuyerTrade][DEBUG] bandingkan batch=%d mine=[pts=%d,choc=%d,fr=%d,pet=%d] target=[pts=%d,choc=%d,fr=%d,pet=%d]", b.num, mPts, mChoc, mFr, mPets, b.pts, b.choc, #b.fruits, petCount))
+		end
 		local exactMatch = (mPts == b.pts and mChoc == b.choc and mFr == #b.fruits and mPets == petCount)
 		local usingForceReady = false
 
@@ -2369,6 +2493,13 @@ local function pushBatchOfferAndReady(stateData)
 					b.lastOfferAt = os.clock()
 					b.offered = true
 					setStatus(string.format("Batch #%d: kirim offer #%d...", b.num, b.offerAttempts), "active")
+					if petCount > 0 or TRADE_DEBUG then
+						warn(string.format("[BuyerTrade][PET] offer#%d batch=%d pts=%d choc=%d fruits=%d pets=%d stateCount=%d", b.offerAttempts, b.num, b.pts, b.choc, #b.fruits, petCount, b.stateCount or 0))
+						for _, inst in ipairs(b.pets or {}) do
+							warn("[BuyerTrade][PET]   kirim: " .. describeInstShort(inst, 20))
+						end
+						warn("[BuyerTrade][PET]   payload keys: pets,chocolate,fruits,points,eggs | mine: " .. tostring(activeState and summarizeTradeState(activeState) or "-"))
+					end
 					local ok, err = pcall(function()
 						tradeRemote:FireServer("offer", payload)
 					end)
@@ -2451,6 +2582,12 @@ local function pushBatchOfferAndReady(stateData)
 		b.offered = true
 		b.offerAttempts = 1
 		setStatus(string.format("Batch #%d: kirim offer...", b.num), "active")
+		if petCount > 0 or TRADE_DEBUG then
+			warn(string.format("[BuyerTrade][PET] offer(fallback) batch=%d pts=%d choc=%d fruits=%d pets=%d", b.num, b.pts, b.choc, #b.fruits, petCount))
+			for _, inst in ipairs(b.pets or {}) do
+				warn("[BuyerTrade][PET]   kirim: " .. describeInstShort(inst, 20))
+			end
+		end
 		pcall(function() tradeRemote:FireServer("offer", payload) end)
 	end
 	task.wait(0.18)
@@ -2765,6 +2902,9 @@ table.insert(Runtime.connections, tradeRemote.OnClientEvent:Connect(function(act
 
 	if action == "state" and type(data) == "table" then
 		if not App.running or not App.order then
+			if TRADE_DEBUG or ENV.TRADE_DEBUG == true then
+				warn("[BuyerTrade][DEBUG] state(manual/no-order): " .. summarizeTradeState(data))
+			end
 			return
 		end
 		local partnerRef, partnerPlr = extractInviterRef(nil, data.partner, data.partnerName, extra1)
@@ -2803,6 +2943,11 @@ table.insert(Runtime.connections, tradeRemote.OnClientEvent:Connect(function(act
 		App.inTrade = true
 		App.batch.lastState = data
 		App.batch.stateCount = App.batch.stateCount + 1
+		local hasPetInterest = ((App.order.targetPets or 0) > 0) or (#(App.batch.pets or {}) > 0)
+		App.batch.debugStates = (App.batch.debugStates or 0) + 1
+		if TRADE_DEBUG or (hasPetInterest and App.batch.debugStates <= 8) then
+			warn(string.format("[BuyerTrade][DEBUG] state#%d batch=%d: %s", App.batch.stateCount, App.batch.num, summarizeTradeState(data)))
+		end
 		if data.readyTheirs == true then
 			App.batch.stateReadyTheirs = true
 		end
@@ -3261,36 +3406,34 @@ local function collectPetsForOrder(petSpecs)
 	local seen = {}
 	if bp then
 		for _, item in ipairs(bp:GetChildren()) do
-			local petName = getPetName(item)
-			if petName then
+			if isNonFruitTool(item) then
 				local key = getFruitKey(item)
 				if not seen[key] then
 					seen[key] = true
-					pool[#pool + 1] = { key = key, name = petName, nameLow = trimLower(petName) }
+					pool[#pool + 1] = { key = key, name = tostring(item.Name or ""), item = item }
 				end
 			end
 		end
 	end
 	table.sort(pool, function(a, b)
-		if a.nameLow ~= b.nameLow then return a.nameLow < b.nameLow end
 		if a.name ~= b.name then return a.name < b.name end
 		return a.key < b.key
 	end)
 	local used = {}
 	local queue, keyToPetName = {}, {}
 	for _, spec in ipairs(petSpecs) do
-		local needLow = trimLower(spec.name)
 		local found = 0
 		for _, entry in ipairs(pool) do
 			if found >= spec.count then break end
-			if not used[entry.key] and entry.nameLow == needLow then
+			if not used[entry.key] and petMatchesSpec(entry.item, spec.name) then
 				used[entry.key] = true
 				found = found + 1
 				queue[#queue + 1] = entry.key
-				keyToPetName[entry.key] = entry.name
+				keyToPetName[entry.key] = spec.name
 			end
 		end
 		if found < spec.count then
+			logBackpackPets("order-shortage")
 			return nil, nil, string.format("Stok %s kurang (%d < %d)", tostring(spec.name), found, spec.count)
 		end
 	end
@@ -3316,6 +3459,12 @@ local function startAutoOrder(order, buyer)
 	end
 	local petQueue, keyToPetName = {}, {}
 	if #petSpecs > 0 then
+		local specText = {}
+		for _, sp in ipairs(petSpecs) do
+			specText[#specText + 1] = tostring(sp.name) .. " x" .. tostring(sp.count)
+		end
+		warn("[BuyerTrade][PET] Order minta: " .. table.concat(specText, ", "))
+		logBackpackPets("order-start")
 		local q, kName, perr = collectPetsForOrder(petSpecs)
 		if not q then return nil, perr end
 		petQueue, keyToPetName = q, kName
