@@ -116,6 +116,7 @@ local POPUP_CLICK_COOLDOWN = 0.8
 local ACCEPT_COOLDOWN = 0.7
 -- Debug log trade (set getgenv().TRADE_DEBUG = true di loader untuk log detail tiap batch/state)
 local TRADE_DEBUG = ENV.TRADE_DEBUG == true
+local PET_OFFER_PROBE_INTERVAL = 0.55 -- jeda antar percobaan format payload pets
 
 -- ── Anti-dobel eksekusi ──────────────────────────────────────────
 getgenv()._BuyerTradeRuntime = getgenv()._BuyerTradeRuntime or {
@@ -2309,6 +2310,96 @@ local function stopOrder(msg, kind)
 	setStatus(msg or "Dihentikan", kind or "warn")
 end
 
+local function briefPetPayload(v)
+	if type(v) ~= "table" then return tostring(v) end
+	local parts = {}
+	for k, val in pairs(v) do
+		if #parts >= 8 then
+			parts[#parts + 1] = "..."
+			break
+		end
+		if type(val) == "boolean" then
+			parts[#parts + 1] = tostring(k)
+		elseif typeof(val) == "Instance" then
+			parts[#parts + 1] = tostring(k) .. "=" .. tostring(val.Name)
+		elseif type(val) == "table" then
+			parts[#parts + 1] = tostring(k) .. "={...}"
+		else
+			parts[#parts + 1] = tostring(k) .. "=" .. tostring(val)
+		end
+	end
+	return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function buildPetFormats(insts)
+	local formats = {}
+	local idNums, idStrs, idMapNum, idMapStr, instMap = {}, {}, {}, {}, {}
+	local idSpeciesMap, idInstanceMap = {}, {}
+	local petTablesFull, petTablesUpperId, petTablesLowerId = {}, {}, {}
+	local speciesList, speciesMap = {}, {}
+	local allNumeric = true
+	for _, inst in ipairs(insts or {}) do
+		local id = inst:GetAttribute("PetId")
+		if id == nil then id = inst:GetAttribute("Id") end
+		local num = tonumber(id)
+		if num then
+			idNums[#idNums + 1] = num
+			idMapNum[num] = true
+		else
+			allNumeric = false
+		end
+		local idStr = tostring(id or "")
+		idStrs[#idStrs + 1] = idStr
+		idMapStr[idStr] = true
+		instMap[inst] = true
+		local species = tostring(inst:GetAttribute("PetSpecies") or inst:GetAttribute("Species") or inst.Name or "")
+		idSpeciesMap[id or idStr] = species
+		idInstanceMap[id or idStr] = inst
+		speciesList[#speciesList + 1] = species
+		speciesMap[species] = (speciesMap[species] or 0) + 1
+		petTablesFull[#petTablesFull + 1] = {
+			PetId = id,
+			PetSpecies = species,
+			Name = species,
+			Species = species,
+			PetMutation = inst:GetAttribute("PetMutation"),
+			PetGiant = inst:GetAttribute("PetGiant"),
+			PetTier = inst:GetAttribute("PetTier"),
+			PetIncome = inst:GetAttribute("PetIncome"),
+		}
+		petTablesUpperId[#petTablesUpperId + 1] = { Id = id, PetId = id, Species = species, PetSpecies = species }
+		petTablesLowerId[#petTablesLowerId + 1] = { id = id, petId = id, species = species, petSpecies = species }
+	end
+	local instArr = {}
+	for _, inst in ipairs(insts or {}) do instArr[#instArr + 1] = inst end
+	formats[#formats + 1] = { name = "instances", value = instArr }
+	if allNumeric and #idNums > 0 then
+		formats[#formats + 1] = { name = "id_array_num", value = idNums }
+		formats[#formats + 1] = { name = "id_map_num", value = idMapNum }
+	end
+	formats[#formats + 1] = { name = "id_array_str", value = idStrs }
+	formats[#formats + 1] = { name = "id_map_str", value = idMapStr }
+	formats[#formats + 1] = { name = "pet_tables_full", value = petTablesFull }
+	formats[#formats + 1] = { name = "id_species_map", value = idSpeciesMap }
+	formats[#formats + 1] = { name = "id_instance_map", value = idInstanceMap }
+	formats[#formats + 1] = { name = "pet_tables_upper_id", value = petTablesUpperId }
+	formats[#formats + 1] = { name = "pet_tables_lower_id", value = petTablesLowerId }
+	formats[#formats + 1] = { name = "species_array", value = speciesList }
+	formats[#formats + 1] = { name = "species_count_map", value = speciesMap }
+	formats[#formats + 1] = { name = "instance_map", value = instMap }
+	return formats
+end
+
+local function selectPetPayload(b, attempt)
+	local formats = b.petFormats
+	if type(formats) == "table" and #formats > 0 then
+		local idx = math.min(math.max(attempt, 1), #formats)
+		local f = formats[idx]
+		return f.value, f.name
+	end
+	return b.pets or {}, "instances"
+end
+
 local function createNextBatch()
 	local o = App.order
 	if not o then return nil, "Order kosong" end
@@ -2409,6 +2500,10 @@ local function createNextBatch()
 		fruitKeys = fruitKeys,
 		pets = petInsts,
 		petKeys = petKeys,
+		petFormats = (#petInsts > 0) and buildPetFormats(petInsts) or {},
+		acceptedPetPayload = nil,
+		lastPetPayload = nil,
+		lastPetFormat = nil,
 		beforeTP = curTP,
 		beforeChoc = curChoc,
 		offered = false,
@@ -2454,7 +2549,7 @@ local function pushBatchOfferAndReady(stateData)
 	end
 
 	local payload = {
-		pets = b.pets or {},
+		pets = (b.acceptedPetPayload ~= nil) and b.acceptedPetPayload or (b.pets or {}),
 		chocolate = b.choc,
 		fruits = b.fruits,
 		points = b.pts,
@@ -2486,19 +2581,36 @@ local function pushBatchOfferAndReady(stateData)
 		local exactMatch = (mPts == b.pts and mChoc == b.choc and mFr == #b.fruits and mPets == petCount)
 		local usingForceReady = false
 
+		if exactMatch and petCount > 0 and b.acceptedPetPayload == nil and b.lastPetPayload ~= nil then
+			b.acceptedPetPayload = b.lastPetPayload
+			warn(string.format("[BuyerTrade][PET] FORMAT DITERIMA: %s (offer#%d, mine.pets=%d)", tostring(b.lastPetFormat), b.offerAttempts or 0, mPets))
+		end
+
+		local petFormats = b.petFormats or {}
+		local maxOfferAttempts = MAX_OFFER_RETRIES
+		if petCount > 0 and #petFormats > maxOfferAttempts then
+			maxOfferAttempts = #petFormats
+		end
+		local attemptInterval = (petCount > 0) and PET_OFFER_PROBE_INTERVAL or OFFER_RETRY_INTERVAL
+
 		if not exactMatch then
-			if b.offerAttempts < MAX_OFFER_RETRIES then
-				if (os.clock() - b.lastOfferAt) >= OFFER_RETRY_INTERVAL then
+			if b.offerAttempts < maxOfferAttempts then
+				if (os.clock() - b.lastOfferAt) >= attemptInterval then
 					b.offerAttempts = b.offerAttempts + 1
 					b.lastOfferAt = os.clock()
 					b.offered = true
+					local petPayload, petFormatName = selectPetPayload(b, b.offerAttempts)
+					payload.pets = petPayload
+					b.lastPetPayload = petPayload
+					b.lastPetFormat = petFormatName
 					setStatus(string.format("Batch #%d: kirim offer #%d...", b.num, b.offerAttempts), "active")
 					if petCount > 0 or TRADE_DEBUG then
-						warn(string.format("[BuyerTrade][PET] offer#%d batch=%d pts=%d choc=%d fruits=%d pets=%d stateCount=%d", b.offerAttempts, b.num, b.pts, b.choc, #b.fruits, petCount, b.stateCount or 0))
-						for _, inst in ipairs(b.pets or {}) do
-							warn("[BuyerTrade][PET]   kirim: " .. describeInstShort(inst, 20))
+						warn(string.format("[BuyerTrade][PET] offer#%d batch=%d format=%s pets=%d payload=%s", b.offerAttempts, b.num, tostring(petFormatName), petCount, briefPetPayload(petPayload)))
+						if petCount > 0 and tostring(petFormatName) == "instances" then
+							for _, inst in ipairs(b.pets or {}) do
+								warn("[BuyerTrade][PET]   kirim: " .. describeInstShort(inst, 20))
+							end
 						end
-						warn("[BuyerTrade][PET]   payload keys: pets,chocolate,fruits,points,eggs | mine: " .. tostring(activeState and summarizeTradeState(activeState) or "-"))
 					end
 					local ok, err = pcall(function()
 						tradeRemote:FireServer("offer", payload)
@@ -2509,7 +2621,7 @@ local function pushBatchOfferAndReady(stateData)
 				end
 				if not b.retryPending then
 					b.retryPending = true
-					task.delay(OFFER_RETRY_INTERVAL + 0.1, function()
+					task.delay(attemptInterval + 0.12, function()
 						b.retryPending = false
 						if App.inTrade and sid == App.sessionId and isAlive() then
 							pushBatchOfferAndReady(b.lastState)
@@ -2530,7 +2642,17 @@ local function pushBatchOfferAndReady(stateData)
 				return
 			end
 
-			-- mine == {0,0,[]} setelah 2x offer -> dikenal sebagai lag sinkronisasi fruits-only di game ini
+			if petCount > 0 then
+				b.overOfferAbort = true
+				warn(string.format("[BuyerTrade][PET] Semua %d format pets ditolak server (mine.pets tetap 0, format terakhir=%s) -> cancel.", maxOfferAttempts, tostring(b.lastPetFormat)))
+				pcall(function() tradeRemote:FireServer("cancel") end)
+				App.running = false
+				setStatus("Server menolak offer pet (semua format dicoba) - kirim log F9", "error")
+				updatePreviewAndControls()
+				return
+			end
+
+			-- mine == {0,0,[]} -> lag sinkronisasi fruits-only di game ini
 			usingForceReady = true
 			if not b.forceReadyLogged then
 				b.forceReadyLogged = true
@@ -2557,7 +2679,7 @@ local function pushBatchOfferAndReady(stateData)
 						chocolate = b.choc,
 						points = b.pts,
 						fruits = b.fruits,
-						pets = b.pets or {},
+						pets = (b.acceptedPetPayload ~= nil) and b.acceptedPetPayload or (b.pets or {}),
 					})
 				end)
 				if not ok then
@@ -2582,11 +2704,12 @@ local function pushBatchOfferAndReady(stateData)
 		b.offered = true
 		b.offerAttempts = 1
 		setStatus(string.format("Batch #%d: kirim offer...", b.num), "active")
+		local fbPetPayload, fbPetFormat = selectPetPayload(b, 1)
+		payload.pets = fbPetPayload
+		b.lastPetPayload = fbPetPayload
+		b.lastPetFormat = fbPetFormat
 		if petCount > 0 or TRADE_DEBUG then
-			warn(string.format("[BuyerTrade][PET] offer(fallback) batch=%d pts=%d choc=%d fruits=%d pets=%d", b.num, b.pts, b.choc, #b.fruits, petCount))
-			for _, inst in ipairs(b.pets or {}) do
-				warn("[BuyerTrade][PET]   kirim: " .. describeInstShort(inst, 20))
-			end
+			warn(string.format("[BuyerTrade][PET] offer(fallback) batch=%d format=%s pets=%d payload=%s", b.num, tostring(fbPetFormat), petCount, briefPetPayload(fbPetPayload)))
 		end
 		pcall(function() tradeRemote:FireServer("offer", payload) end)
 	end
@@ -2602,7 +2725,7 @@ local function pushBatchOfferAndReady(stateData)
 				chocolate = b.choc,
 				points = b.pts,
 				fruits = b.fruits,
-				pets = b.pets or {},
+				pets = (b.acceptedPetPayload ~= nil) and b.acceptedPetPayload or (b.pets or {}),
 			})
 		end)
 	end
