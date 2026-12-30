@@ -259,7 +259,15 @@ local function getFruitGiantPercent(item)
 	if not item then
 		return nil
 	end
-	for _, attrName in ipairs({ "Giant", "GiantPercent", "GiantPct", "SizePercent", "ScalePercent" }) do
+	local nameLow = string.lower(tostring(item.Name or ""))
+	local pctStr = string.match(nameLow, "giant%s*%+?%s*(%d+%.?%d*)%%")
+	if pctStr then
+		local namePct = tonumber(pctStr)
+		if namePct and namePct > 0 then
+			return namePct
+		end
+	end
+	for _, attrName in ipairs({ "Giant", "GiantPercent", "GiantPct", "Size", "Scale", "Weight", "SizePercent", "ScalePercent" }) do
 		local v = item:GetAttribute(attrName)
 		if type(v) == "number" and v > 0 then
 			return v
@@ -272,15 +280,10 @@ local function getFruitGiantPercent(item)
 			end
 		end
 	end
-	local nameLow = string.lower(tostring(item.Name or ""))
-	local pct = string.match(nameLow, "giant%s*%+?%s*(%d+%.?%d*)%%")
-	if pct then
-		return tonumber(pct)
-	end
 	local mutLow = string.lower(trimStr(item:GetAttribute("Mutation")))
-	pct = string.match(mutLow, "giant%s*%+?%s*(%d+%.?%d*)%%")
-	if pct then
-		return tonumber(pct)
+	local mutPct = string.match(mutLow, "giant%s*%+?%s*(%d+%.?%d*)%%")
+	if mutPct then
+		return tonumber(mutPct)
 	end
 	if string.find(nameLow, "giant", 1, true) then
 		return 0
@@ -290,6 +293,56 @@ end
 
 local function isFruitTool(item)
 	return typeof(item) == "Instance" and item:IsA("Tool") and item:GetAttribute("Fruit") ~= nil
+end
+
+local PET_PRODUCT_LIST = { "Crystal Fox", "Crystal Golem", "Baby Magma Titan", "Penguin", "Snowman", "Cookie Golem" }
+local PET_CANONICAL = {}
+for _, petName in ipairs(PET_PRODUCT_LIST) do
+	PET_CANONICAL[string.lower((string.gsub(petName, "[%s_%-]", "")))] = petName
+end
+
+local function compactProductKey(raw)
+	return (string.lower(trimStr(raw)):gsub("[%s_%-%+%%]", ""))
+end
+
+local function getPetCanonicalName(raw)
+	if raw == nil then return nil end
+	return PET_CANONICAL[compactProductKey(raw)]
+end
+
+local function getPetName(item)
+	if typeof(item) ~= "Instance" or not item:IsA("Tool") then return nil end
+	if isFruitTool(item) then return nil end
+	local canon = getPetCanonicalName(item.Name)
+	if canon then return canon end
+	for _, attrName in ipairs({ "Species", "Pet", "PetName" }) do
+		local val = item:GetAttribute(attrName)
+		if val ~= nil then
+			canon = getPetCanonicalName(val)
+			if canon then return canon end
+		end
+	end
+	return nil
+end
+
+local function isToolStillHeld(key)
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	if bp then
+		for _, item in ipairs(bp:GetChildren()) do
+			if typeof(item) == "Instance" and item:IsA("Tool") and getFruitKey(item) == key then
+				return true, "backpack"
+			end
+		end
+	end
+	local ch = LocalPlayer.Character
+	if ch then
+		for _, item in ipairs(ch:GetChildren()) do
+			if typeof(item) == "Instance" and item:IsA("Tool") and getFruitKey(item) == key then
+				return true, "character"
+			end
+		end
+	end
+	return false, nil
 end
 
 local function matchesGiantFilter(item, giantOnly, minGiantPct)
@@ -546,7 +599,7 @@ local function setWebhookStatus(text, kind)
 	end
 end
 
-local function sendDiscordWebhook(titleStr, partnerName, tpSent, chocSent, frSent, frBreakdown, beforeTP, afterTP, beforeChoc, afterChoc, forceSend)
+local function sendDiscordWebhook(titleStr, partnerName, tpSent, chocSent, frSent, frBreakdown, beforeTP, afterTP, beforeChoc, afterChoc, forceSend, petSent)
 	if not forceSend and not Config.webhookEnabled then
 		return false, "Webhook nonaktif"
 	end
@@ -575,6 +628,9 @@ local function sendDiscordWebhook(titleStr, partnerName, tpSent, chocSent, frSen
 	if frSent and frSent > 0 then
 		local bd = (frBreakdown and frBreakdown ~= "") and (" (" .. frBreakdown .. ")") or ""
 		table.insert(sentLines, string.format("Fruits: %d%s", frSent, bd))
+	end
+	if petSent and petSent > 0 then
+		table.insert(sentLines, string.format("Pets: %d", petSent))
 	end
 	if #sentLines == 0 then
 		table.insert(sentLines, "Test notification (no items sent)")
@@ -1743,6 +1799,9 @@ local function updatePreviewAndControls()
 		if o.targetFruits > 0 then
 			table.insert(parts, string.format("%d/%d Fr", o.deliveredFruits, o.targetFruits))
 		end
+		if (o.targetPets or 0) > 0 then
+			table.insert(parts, string.format("%d/%d Pet", o.deliveredPets or 0, o.targetPets))
+		end
 		UI.previewLbl.Text = "Progress: " .. table.concat(parts, " | ")
 		UI.previewLbl.TextColor3 = P.statusActive
 	else
@@ -1983,14 +2042,15 @@ local function rebuildHistoryUI()
 		end
 	end
 
-	local sumTP, sumChoc, sumFr = 0, 0, 0
+	local sumTP, sumChoc, sumFr, sumPet = 0, 0, 0, 0
 	for _, r in ipairs(History) do
 		sumTP = sumTP + (tonumber(r.tp) or 0)
 		sumChoc = sumChoc + (tonumber(r.choc) or 0)
 		sumFr = sumFr + (tonumber(r.fruits) or 0)
+		sumPet = sumPet + (tonumber(r.pets) or 0)
 	end
 	if UI.historySummaryLbl then
-		UI.historySummaryLbl.Text = string.format("%d log | %s TP | %s Ch | %d Fr", #History, formatInt(sumTP), formatInt(sumChoc), sumFr)
+		UI.historySummaryLbl.Text = string.format("%d log | %s TP | %s Ch | %d Fr | %d Pet", #History, formatInt(sumTP), formatInt(sumChoc), sumFr, sumPet)
 	end
 
 	if #History == 0 then
@@ -2053,6 +2113,7 @@ local function rebuildHistoryUI()
 		if (tonumber(rec.tp) or 0) > 0 then table.insert(parts, formatInt(rec.tp) .. " TP") end
 		if (tonumber(rec.choc) or 0) > 0 then table.insert(parts, formatInt(rec.choc) .. " Ch") end
 		if (tonumber(rec.fruits) or 0) > 0 then table.insert(parts, tostring(rec.fruits) .. " Fr") end
+		if (tonumber(rec.pets) or 0) > 0 then table.insert(parts, tostring(rec.pets) .. " Pet") end
 		local itemLbl = Instance.new("TextLabel")
 		itemLbl.Size = UDim2.new(1, -16, 0, 14)
 		itemLbl.Position = UDim2.fromOffset(8, 19)
@@ -2141,8 +2202,9 @@ local function createNextBatch()
 	local remTP = math.max(0, o.targetTP - o.deliveredTP)
 	local remChoc = math.max(0, o.targetChoc - o.deliveredChoc)
 	local remFruits = math.max(0, o.targetFruits - o.deliveredFruits)
+	local remPets = math.max(0, (o.targetPets or 0) - (o.deliveredPets or 0))
 
-	if remTP <= 0 and remChoc <= 0 and remFruits <= 0 then
+	if remTP <= 0 and remChoc <= 0 and remFruits <= 0 and remPets <= 0 then
 		return "done", nil
 	end
 
@@ -2185,12 +2247,47 @@ local function createNextBatch()
 		end
 	end
 
+	local remainingSlots = MAX_FRUITS_PER_TRADE - #fruitInsts
+	local pickPets = math.min(remainingSlots, remPets)
+	local petInsts, petKeys = {}, {}
+	if pickPets > 0 then
+		local bp = LocalPlayer:FindFirstChild("Backpack")
+		local bpPets = {}
+		if bp then
+			for _, item in ipairs(bp:GetChildren()) do
+				if getPetName(item) then
+					local key = getFruitKey(item)
+					if not bpPets[key] then
+						bpPets[key] = item
+					end
+				end
+			end
+		end
+		local picked = {}
+		for _, key in ipairs(o.petQueue or {}) do
+			if #petInsts >= pickPets then break end
+			if not (o.deliveredPetKeys and o.deliveredPetKeys[key]) and not picked[key] then
+				local inst = bpPets[key]
+				if inst then
+					picked[key] = true
+					table.insert(petInsts, inst)
+					table.insert(petKeys, key)
+				end
+			end
+		end
+		if #petInsts < pickPets then
+			return nil, string.format("Pet di Backpack kurang (%d/%d) - pindahkan pet dari Pen ke Backpack", #petInsts, pickPets)
+		end
+	end
+
 	return {
 		num = o.batchCounter + 1,
 		pts = remTP,
 		choc = remChoc,
 		fruits = fruitInsts,
 		fruitKeys = fruitKeys,
+		pets = petInsts,
+		petKeys = petKeys,
 		beforeTP = curTP,
 		beforeChoc = curChoc,
 		offered = false,
@@ -2229,13 +2326,14 @@ local function pushBatchOfferAndReady(stateData)
 	end
 
 	-- Guard anti kirim kosong
-	if b.pts <= 0 and b.choc <= 0 and #b.fruits == 0 then
+	local petCount = #(b.pets or {})
+	if b.pts <= 0 and b.choc <= 0 and #b.fruits == 0 and petCount == 0 then
 		pcall(function() tradeRemote:FireServer("cancel") end)
 		return
 	end
 
 	local payload = {
-		pets = {},
+		pets = b.pets or {},
 		chocolate = b.choc,
 		fruits = b.fruits,
 		points = b.pts,
@@ -2247,12 +2345,13 @@ local function pushBatchOfferAndReady(stateData)
 		local mPts = tonumber(mine.points) or 0
 		local mChoc = tonumber(mine.chocolate) or 0
 		local mFr = countTableEntries(mine.fruits)
-		local mineHasAny = (mPts > 0 or mChoc > 0 or mFr > 0)
+		local mPets = countTableEntries(mine.pets)
+		local mineHasAny = (mPts > 0 or mChoc > 0 or mFr > 0 or mPets > 0)
 
 		-- Guard KERAS anti kelebihan (over-offer)
-		if mPts > b.pts or mChoc > b.choc or mFr > #b.fruits then
+		if mPts > b.pts or mChoc > b.choc or mFr > #b.fruits or mPets > petCount then
 			b.overOfferAbort = true
-			warn(string.format("[BuyerTrade] OVER-OFFER terdeteksi! mine=[%d,%d,%d] > batch=[%d,%d,%d] -> cancel!", mPts, mChoc, mFr, b.pts, b.choc, #b.fruits))
+			warn(string.format("[BuyerTrade] OVER-OFFER terdeteksi! mine=[%d,%d,%d,%d] > batch=[%d,%d,%d,%d] -> cancel!", mPts, mChoc, mFr, mPets, b.pts, b.choc, #b.fruits, petCount))
 			pcall(function() tradeRemote:FireServer("cancel") end)
 			App.running = false
 			setStatus("Dibatalkan: offer melebihi target!", "error")
@@ -2260,7 +2359,7 @@ local function pushBatchOfferAndReady(stateData)
 			return
 		end
 
-		local exactMatch = (mPts == b.pts and mChoc == b.choc and mFr == #b.fruits)
+		local exactMatch = (mPts == b.pts and mChoc == b.choc and mFr == #b.fruits and mPets == petCount)
 		local usingForceReady = false
 
 		if not exactMatch then
@@ -2292,10 +2391,10 @@ local function pushBatchOfferAndReady(stateData)
 			if mineHasAny then
 				-- State lokal terisi TAPI tidak cocok jumlahnya -> jangan pernah ready!
 				b.overOfferAbort = true
-				warn(string.format("[BuyerTrade] Offer mismatch non-zero! mine=[%d,%d,%d] vs target=[%d,%d,%d] -> cancel.", mPts, mChoc, mFr, b.pts, b.choc, #b.fruits))
+				warn(string.format("[BuyerTrade] Offer mismatch non-zero! mine=[%d,%d,%d,%d] vs target=[%d,%d,%d,%d] -> cancel.", mPts, mChoc, mFr, mPets, b.pts, b.choc, #b.fruits, petCount))
 				pcall(function() tradeRemote:FireServer("cancel") end)
 				App.running = false
-				setStatus(string.format("Offer tidak cocok (%d/%d Fr) -> stop", mFr, #b.fruits), "error")
+				setStatus(string.format("Offer tidak cocok (%d/%d Fr, %d/%d Pet) -> stop", mFr, #b.fruits, mPets, petCount), "error")
 				updatePreviewAndControls()
 				return
 			end
@@ -2327,7 +2426,7 @@ local function pushBatchOfferAndReady(stateData)
 						chocolate = b.choc,
 						points = b.pts,
 						fruits = b.fruits,
-						pets = {},
+						pets = b.pets or {},
 					})
 				end)
 				if not ok then
@@ -2366,7 +2465,7 @@ local function pushBatchOfferAndReady(stateData)
 				chocolate = b.choc,
 				points = b.pts,
 				fruits = b.fruits,
-				pets = {},
+				pets = b.pets or {},
 			})
 		end)
 	end
@@ -2394,6 +2493,8 @@ local function verifyClosedBatch(b, o, closedStatus)
 	local tpDrop, chocDrop = 0, 0
 	local removedKeys = {}
 	local removedCount = 0
+	local removedPetKeys = {}
+	local removedPetCount = 0
 
 	while elapsed < maxWait and isAlive() do
 		task.wait(VERIFY_POLL_INTERVAL)
@@ -2413,11 +2514,22 @@ local function verifyClosedBatch(b, o, closedStatus)
 				removedCount = removedCount + 1
 			end
 		end
+		removedPetKeys = {}
+		removedPetCount = 0
+		for _, k in ipairs(b.petKeys or {}) do
+			local still = isToolStillHeld(k)
+			if not still then
+				removedPetKeys[k] = true
+				removedPetCount = removedPetCount + 1
+			end
+		end
 
 		local tpDone = (b.pts <= 0) or (tpDrop >= b.pts)
 		local chocDone = (b.choc <= 0) or (chocDrop >= b.choc)
 		local frDone = (#b.fruitKeys <= 0) or (removedCount >= #b.fruitKeys)
-		if tpDone and chocDone and frDone then
+		local petTotal = #(b.petKeys or {})
+		local petDone = (petTotal <= 0) or (removedPetCount >= petTotal)
+		if tpDone and chocDone and frDone and petDone then
 			task.wait(0.25)
 			break
 		end
@@ -2437,21 +2549,33 @@ local function verifyClosedBatch(b, o, closedStatus)
 			removedCount = removedCount + 1
 		end
 	end
+	removedPetKeys = {}
+	removedPetCount = 0
+	for _, k in ipairs(b.petKeys or {}) do
+		local still = isToolStillHeld(k)
+		if not still then
+			removedPetKeys[k] = true
+			removedPetCount = removedPetCount + 1
+		end
+	end
 
 	local frTarget = #b.fruitKeys
+	local petTarget = #(b.petKeys or {})
 	local tpLooksDone = (b.pts > 0) and (tpDrop >= math.max(1, math.floor(b.pts * 0.5)))
 	local chocLooksDone = (b.choc > 0) and (chocDrop >= math.max(1, math.floor(b.choc * 0.5)))
 	local allFruitsGone = (frTarget > 0) and (removedCount == frTarget)
 	local partialFruits = (frTarget > 0) and (removedCount > 0 and removedCount < frTarget)
-	local anyDrop = (tpDrop > 0) or (chocDrop > 0) or (removedCount > 0)
+	local allPetsGone = (petTarget > 0) and (removedPetCount == petTarget)
+	local partialPets = (petTarget > 0) and (removedPetCount > 0 and removedPetCount < petTarget)
+	local anyDrop = (tpDrop > 0) or (chocDrop > 0) or (removedCount > 0) or (removedPetCount > 0)
 
 	local verdict = "retry" -- ok | retry | pause
 	local note = ""
 
 	if closedStatus == "completed" then
-		if partialFruits or (frTarget > 0 and not allFruitsGone) then
+		if partialFruits or (frTarget > 0 and not allFruitsGone) or partialPets or (petTarget > 0 and not allPetsGone) then
 			verdict = "pause"
-			note = string.format("Batch #%d ambigu: completed tapi fruit %d/%d keluar. Cek manual!", b.num, removedCount, frTarget)
+			note = string.format("Batch #%d ambigu: completed tapi item %d/%d keluar. Cek manual!", b.num, removedCount + removedPetCount, frTarget + petTarget)
 		else
 			verdict = "ok"
 			if b.pts > 0 then o.deliveredTP = o.deliveredTP + b.pts end
@@ -2462,6 +2586,12 @@ local function verifyClosedBatch(b, o, closedStatus)
 					o.deliveredFruits = o.deliveredFruits + 1
 				end
 			end
+			for k in pairs(removedPetKeys) do
+				if not o.deliveredPetKeys[k] then
+					o.deliveredPetKeys[k] = true
+					o.deliveredPets = (o.deliveredPets or 0) + 1
+				end
+			end
 			o.batchCounter = o.batchCounter + 1
 			o.retryCount = 0
 			note = string.format("Batch #%d sukses!", b.num)
@@ -2469,25 +2599,26 @@ local function verifyClosedBatch(b, o, closedStatus)
 	elseif closedStatus == "cancelled" then
 		if anyDrop then
 			verdict = "pause"
-			note = string.format("Cancel tapi saldo/fruit berubah (TP-%s Ch-%s Fr-%d). Cek manual!", formatInt(tpDrop), formatInt(chocDrop), removedCount)
+			note = string.format("Cancel tapi saldo/item berubah (TP-%s Ch-%s Fr-%d Pet-%d). Cek manual!", formatInt(tpDrop), formatInt(chocDrop), removedCount, removedPetCount)
 		else
 			verdict = "retry"
 			note = string.format("Batch #%d dibatalkan/timeout", b.num)
 		end
 	else
-		if partialFruits then
+		if partialFruits or partialPets then
 			verdict = "pause"
-			note = string.format("Batch #%d: fruit terhapus sebagian (%d/%d). Cek manual!", b.num, removedCount, frTarget)
+			note = string.format("Batch #%d: item terhapus sebagian (Fr %d/%d, Pet %d/%d). Cek manual!", b.num, removedCount, frTarget, removedPetCount, petTarget)
 		elseif (b.pts > 0 and tpDrop > 0 and not tpLooksDone) or (b.choc > 0 and chocDrop > 0 and not chocLooksDone) then
 			verdict = "pause"
 			note = string.format("Batch #%d: saldo berubah sebagian (TP-%s Ch-%s). Cek manual!", b.num, formatInt(tpDrop), formatInt(chocDrop))
 		else
-			local confirmedByFruits = allFruitsGone
+			local confirmedByFruits = allFruitsGone or allPetsGone
 			local confirmedTP = (b.pts <= 0) or tpLooksDone or confirmedByFruits
 			local confirmedChoc = (b.choc <= 0) or chocLooksDone or confirmedByFruits
 			local confirmedFr = (frTarget <= 0) or allFruitsGone
+			local confirmedPets = (petTarget <= 0) or allPetsGone
 
-			if anyDrop and confirmedTP and confirmedChoc and confirmedFr then
+			if anyDrop and confirmedTP and confirmedChoc and confirmedFr and confirmedPets then
 				verdict = "ok"
 				if b.pts > 0 then o.deliveredTP = o.deliveredTP + b.pts end
 				if b.choc > 0 then o.deliveredChoc = o.deliveredChoc + b.choc end
@@ -2495,6 +2626,12 @@ local function verifyClosedBatch(b, o, closedStatus)
 					if not o.deliveredFruitKeys[k] then
 						o.deliveredFruitKeys[k] = true
 						o.deliveredFruits = o.deliveredFruits + 1
+					end
+				end
+				for k in pairs(removedPetKeys) do
+					if not o.deliveredPetKeys[k] then
+						o.deliveredPetKeys[k] = true
+						o.deliveredPets = (o.deliveredPets or 0) + 1
 					end
 				end
 				o.batchCounter = o.batchCounter + 1
@@ -2510,7 +2647,7 @@ local function verifyClosedBatch(b, o, closedStatus)
 				end
 			else
 				verdict = "pause"
-				note = string.format("Batch #%d tidak pasti (TP-%s Ch-%s Fr-%d/%d). Cek manual!", b.num, formatInt(tpDrop), formatInt(chocDrop), removedCount, frTarget)
+				note = string.format("Batch #%d tidak pasti (TP-%s Ch-%s Fr-%d/%d Pet-%d/%d). Cek manual!", b.num, formatInt(tpDrop), formatInt(chocDrop), removedCount, frTarget, removedPetCount, petTarget)
 			end
 		end
 	end
@@ -2554,12 +2691,13 @@ local function verifyClosedBatch(b, o, closedStatus)
 	local remTP = math.max(0, o.targetTP - o.deliveredTP)
 	local remChoc = math.max(0, o.targetChoc - o.deliveredChoc)
 	local remFruits = math.max(0, o.targetFruits - o.deliveredFruits)
-	local orderFinished = (remTP <= 0 and remChoc <= 0 and remFruits <= 0)
+	local remPets = math.max(0, (o.targetPets or 0) - (o.deliveredPets or 0))
+	local orderFinished = (remTP <= 0 and remChoc <= 0 and remFruits <= 0 and remPets <= 0)
 
 	if Config.webhookMode == "batch" then
 		local recTitle = "Batch #" .. tostring(b.num) .. " Sukses"
 		task.spawn(function()
-			local ok, msg = sendDiscordWebhook(recTitle, o.buyerName, b.pts, b.choc, removedCount, batchBd, b.beforeTP, finalTP, b.beforeChoc, finalChoc, false)
+			local ok, msg = sendDiscordWebhook(recTitle, o.buyerName, b.pts, b.choc, removedCount, batchBd, b.beforeTP, finalTP, b.beforeChoc, finalChoc, false, removedPetCount)
 			if Config.webhookEnabled then
 				setWebhookStatus(msg, ok and "done" or "error")
 			end
@@ -2572,6 +2710,7 @@ local function verifyClosedBatch(b, o, closedStatus)
 				tp = b.pts,
 				choc = b.choc,
 				fruits = removedCount,
+				pets = removedPetCount,
 				fruitBreakdown = batchBd,
 			})
 		end
@@ -2589,11 +2728,12 @@ local function verifyClosedBatch(b, o, closedStatus)
 			tp = o.deliveredTP,
 			choc = o.deliveredChoc,
 			fruits = o.deliveredFruits,
+			pets = o.deliveredPets or 0,
 			fruitBreakdown = totalBd,
 		})
 		if Config.webhookMode ~= "batch" then
 			task.spawn(function()
-				local ok, msg = sendDiscordWebhook("Trade Completed", o.buyerName, o.deliveredTP, o.deliveredChoc, o.deliveredFruits, totalBd, o.startTP, finalTP, o.startChoc, finalChoc, false)
+				local ok, msg = sendDiscordWebhook("Trade Completed", o.buyerName, o.deliveredTP, o.deliveredChoc, o.deliveredFruits, totalBd, o.startTP, finalTP, o.startChoc, finalChoc, false, o.deliveredPets or 0)
 				if Config.webhookEnabled then
 					setWebhookStatus(msg, ok and "done" or "error")
 				end
@@ -2601,10 +2741,11 @@ local function verifyClosedBatch(b, o, closedStatus)
 		end
 
 		local doneMsg = string.format(
-			"SELESAI! %s TP | %s Ch | %d Fr",
+			"SELESAI! %s TP | %s Ch | %d Fr | %d Pet",
 			formatInt(o.deliveredTP),
 			formatInt(o.deliveredChoc),
-			o.deliveredFruits
+			o.deliveredFruits,
+			o.deliveredPets or 0
 		)
 		App.running = false
 		App.order = nil
@@ -2613,7 +2754,7 @@ local function verifyClosedBatch(b, o, closedStatus)
 		setStatus(doneMsg, "done")
 	else
 		rebuildHistoryUI()
-		setStatus(string.format("%s Sisa: %s TP | %s Ch | %d Fr", note, formatInt(remTP), formatInt(remChoc), remFruits), "active")
+		setStatus(string.format("%s Sisa: %s TP | %s Ch | %d Fr | %d Pet", note, formatInt(remTP), formatInt(remChoc), remFruits, remPets), "active")
 		updatePreviewAndControls()
 	end
 end
@@ -2725,6 +2866,7 @@ end))
 -- ── Main Order Loop ──────────────────────────────────────────────
 local function startOrder(autoCfg)
 	local buyerPlr, targetTP, targetChoc, fruitQueue, keyToMutKey, keyToMutLabel
+	local petQueue, keyToPetName
 
 	if autoCfg then
 		-- Order otomatis dari bot toko (buyer & item sudah ditentukan)
@@ -2734,6 +2876,8 @@ local function startOrder(autoCfg)
 		fruitQueue = autoCfg.fruitQueue or {}
 		keyToMutKey = autoCfg.keyToMutKey or {}
 		keyToMutLabel = autoCfg.keyToMutLabel or {}
+		petQueue = autoCfg.petQueue or {}
+		keyToPetName = autoCfg.keyToPetName or {}
 	else
 		refreshData()
 		rebuildPlayerListUI()
@@ -2749,6 +2893,7 @@ local function startOrder(autoCfg)
 		buyerPlr = eval.buyerPlr
 		targetTP = eval.tp
 		targetChoc = eval.choc
+		petQueue, keyToPetName = {}, {}
 
 		fruitQueue, keyToMutKey, keyToMutLabel = {}, {}, {}
 		if eval.fruits > 0 then
@@ -2770,17 +2915,22 @@ local function startOrder(autoCfg)
 		targetTP = targetTP,
 		targetChoc = targetChoc,
 		targetFruits = #fruitQueue,
+		targetPets = #petQueue,
 		startTP = getAttrNum("TimePoints"),
 		startChoc = getAttrNum("Chocolate"),
 		fruitQueue = fruitQueue,
 		keyToMutKey = keyToMutKey,
 		keyToMutLabel = keyToMutLabel,
+		petQueue = petQueue,
+		keyToPetName = keyToPetName,
 		deliveredMutCounts = {},
 		deliveredMutLabels = {},
 		deliveredTP = 0,
 		deliveredChoc = 0,
 		deliveredFruits = 0,
+		deliveredPets = 0,
 		deliveredFruitKeys = {},
+		deliveredPetKeys = {},
 		batchCounter = 0,
 		retryCount = 0,
 	}
@@ -2820,7 +2970,7 @@ local function startOrder(autoCfg)
 				App.running = false
 				App.order = nil
 				fullRefreshUI(false)
-				setStatus(string.format("SELESAI! %s TP | %s Ch | %d Fr", formatInt(o.deliveredTP), formatInt(o.deliveredChoc), o.deliveredFruits), "done")
+				setStatus(string.format("SELESAI! %s TP | %s Ch | %d Fr | %d Pet", formatInt(o.deliveredTP), formatInt(o.deliveredChoc), o.deliveredFruits, o.deliveredPets or 0), "done")
 				break
 			elseif not nb then
 				App.running = false
@@ -2944,12 +3094,32 @@ local function collectInventoryItems()
 					if trimLower(fruitName) ~= trimLower(mutLabel) then
 						add(fruitName, 1)
 					end
+					local giantPct = getFruitGiantPercent(item)
+					if giantPct and giantPct >= 1000 then
+						add("Giant 1000%", 1)
+					end
 				end
 			end
 		end
 	end
 	scan(LocalPlayer:FindFirstChild("Backpack"))
 	scan(LocalPlayer.Character)
+
+	-- Pet hanya bisa ditrade dari Backpack, bukan dari PenPets.
+	local petSeen = {}
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	if bp then
+		for _, item in ipairs(bp:GetChildren()) do
+			local petName = getPetName(item)
+			if petName then
+				local key = getFruitKey(item)
+				if not petSeen[key] then
+					petSeen[key] = true
+					add(petName, 1)
+				end
+			end
+		end
+	end
 
 	local items = {}
 	for _, low in ipairs(order) do
@@ -2961,32 +3131,46 @@ local function collectInventoryItems()
 	return items
 end
 
+local function isGiant1000ProductName(raw)
+	local key = compactProductKey(raw)
+	return key == "giant1000" or key == "giant1000pct" or key == "giant1000percent"
+end
+
 local function parseOrderItems(items)
 	if type(items) ~= "table" then
-		return nil, nil, nil, "Format item order tidak valid"
+		return nil, nil, nil, nil, "Format item order tidak valid"
 	end
-	local tp, choc, specs = 0, 0, {}
+	local tp, choc, specs, petSpecs = 0, 0, {}, {}
 	for _, it in ipairs(items) do
 		if type(it) == "table" then
 			local name = trimStr(it.name or it.product or "")
+			local source = trimStr(it.source or "")
+			local matchName = source ~= "" and source or name
 			local count = math.floor(tonumber(it.count or it.qty or 0) or 0)
 			if name ~= "" and count > 0 then
-				local low = trimLower(name)
+				local low = trimLower(matchName)
 				local compactLow = string.gsub(low, "[%s_%-]", "")
 				if TP_PRODUCT_NAMES[low] or TP_PRODUCT_NAMES[compactLow] then
 					tp = tp + count
 				elseif CHOCO_PRODUCT_NAMES[low] or CHOCO_PRODUCT_NAMES[compactLow] then
 					choc = choc + count
+				elseif isGiant1000ProductName(matchName) then
+					specs[#specs + 1] = { name = name, count = count, giantOnly = true }
 				else
-					specs[#specs + 1] = { name = name, count = count }
+					local petName = getPetCanonicalName(matchName)
+					if petName then
+						petSpecs[#petSpecs + 1] = { name = petName, count = count }
+					else
+						specs[#specs + 1] = { name = matchName, count = count }
+					end
 				end
 			end
 		end
 	end
-	if tp <= 0 and choc <= 0 and #specs == 0 then
-		return nil, nil, nil, "Order tidak berisi item"
+	if tp <= 0 and choc <= 0 and #specs == 0 and #petSpecs == 0 then
+		return nil, nil, nil, nil, "Order tidak berisi item"
 	end
-	return tp, choc, specs, nil
+	return tp, choc, specs, petSpecs, nil
 end
 
 local function splitFruitSpec(raw)
@@ -3017,6 +3201,7 @@ local function collectFruitsForOrder(specs)
 						mutLabelLow = trimLower(mutLabel),
 						mutKey = mutKey,
 						mutLabel = mutLabel,
+						giantPct = getFruitGiantPercent(item) or 0,
 					}
 				end
 			end
@@ -3042,11 +3227,20 @@ local function collectFruitsForOrder(specs)
 	end
 
 	for _, spec in ipairs(specs) do
-		local fruitNeed, mutNeed = splitFruitSpec(spec.name)
+		local fruitNeed, mutNeed = nil, nil
+		if not spec.giantOnly then
+			fruitNeed, mutNeed = splitFruitSpec(spec.name)
+		end
 		local found = 0
 		for _, entry in ipairs(pool) do
 			if found >= spec.count then break end
-			if not used[entry.key] and matches(entry, fruitNeed, mutNeed) then
+			local ok = false
+			if spec.giantOnly then
+				ok = entry.giantPct >= 1000
+			else
+				ok = matches(entry, fruitNeed, mutNeed)
+			end
+			if not used[entry.key] and ok then
 				used[entry.key] = true
 				found = found + 1
 				queue[#queue + 1] = entry.key
@@ -3061,8 +3255,50 @@ local function collectFruitsForOrder(specs)
 	return queue, keyToMutKey, keyToMutLabel, nil
 end
 
+local function collectPetsForOrder(petSpecs)
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	local pool = {}
+	local seen = {}
+	if bp then
+		for _, item in ipairs(bp:GetChildren()) do
+			local petName = getPetName(item)
+			if petName then
+				local key = getFruitKey(item)
+				if not seen[key] then
+					seen[key] = true
+					pool[#pool + 1] = { key = key, name = petName, nameLow = trimLower(petName) }
+				end
+			end
+		end
+	end
+	table.sort(pool, function(a, b)
+		if a.nameLow ~= b.nameLow then return a.nameLow < b.nameLow end
+		if a.name ~= b.name then return a.name < b.name end
+		return a.key < b.key
+	end)
+	local used = {}
+	local queue, keyToPetName = {}, {}
+	for _, spec in ipairs(petSpecs) do
+		local needLow = trimLower(spec.name)
+		local found = 0
+		for _, entry in ipairs(pool) do
+			if found >= spec.count then break end
+			if not used[entry.key] and entry.nameLow == needLow then
+				used[entry.key] = true
+				found = found + 1
+				queue[#queue + 1] = entry.key
+				keyToPetName[entry.key] = entry.name
+			end
+		end
+		if found < spec.count then
+			return nil, nil, string.format("Stok %s kurang (%d < %d)", tostring(spec.name), found, spec.count)
+		end
+	end
+	return queue, keyToPetName, nil
+end
+
 local function startAutoOrder(order, buyer)
-	local tp, choc, specs, err = parseOrderItems(order.items)
+	local tp, choc, specs, petSpecs, err = parseOrderItems(order.items)
 	if err then return nil, err end
 	local curTP = getAttrNum("TimePoints")
 	local curChoc = getAttrNum("Chocolate")
@@ -3078,6 +3314,12 @@ local function startAutoOrder(order, buyer)
 		if not q then return nil, ferr end
 		fruitQueue, keyToMutKey, keyToMutLabel = q, kMut, kLbl
 	end
+	local petQueue, keyToPetName = {}, {}
+	if #petSpecs > 0 then
+		local q, kName, perr = collectPetsForOrder(petSpecs)
+		if not q then return nil, perr end
+		petQueue, keyToPetName = q, kName
+	end
 	local state = startOrder({
 		buyer = buyer,
 		tp = tp,
@@ -3085,6 +3327,8 @@ local function startAutoOrder(order, buyer)
 		fruitQueue = fruitQueue,
 		keyToMutKey = keyToMutKey,
 		keyToMutLabel = keyToMutLabel,
+		petQueue = petQueue,
+		keyToPetName = keyToPetName,
 	})
 	return state, nil
 end
@@ -3095,10 +3339,11 @@ local function watchAutoOrder(order, state)
 		if Service then
 			Service.track({
 				Status = "trading " .. code,
-				Progress = string.format("%s/%s TP | %s/%s Ch | %d/%d Fr",
+				Progress = string.format("%s/%s TP | %s/%s Ch | %d/%d Fr | %d/%d Pet",
 					formatInt(state.deliveredTP), formatInt(state.targetTP),
 					formatInt(state.deliveredChoc), formatInt(state.targetChoc),
-					state.deliveredFruits, state.targetFruits),
+					state.deliveredFruits, state.targetFruits,
+					state.deliveredPets or 0, state.targetPets or 0),
 			})
 		end
 		task.wait(2)
@@ -3106,6 +3351,7 @@ local function watchAutoOrder(order, state)
 	local deliveredEnough = state.deliveredTP >= state.targetTP
 		and state.deliveredChoc >= state.targetChoc
 		and state.deliveredFruits >= state.targetFruits
+		and (state.deliveredPets or 0) >= (state.targetPets or 0)
 	if deliveredEnough then
 		local okDone = Service and Service.done(code)
 		autoSetStatus(okDone and ("Selesai " .. code) or ("Done gagal dilapor " .. code), okDone and "done" or "error")
