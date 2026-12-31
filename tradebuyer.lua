@@ -79,6 +79,11 @@ function Service.getOrder()
 	if res and type(res.order) == "table" then return res.order end
 	return nil
 end
+function Service.orderInfo(code)
+	local res = storeCall("order_info", { code = code })
+	if res and type(res.order) == "table" then return res.order end
+	return nil
+end
 function Service.track(stats) return storeCall("track", { stats = stats }) end
 function Service.inventory(items) return storeCall("inventory", { items = items }) end
 function Service.status(code, state, note)
@@ -3791,6 +3796,16 @@ task.spawn(function()
 			if pending then
 				local ord = pending.order
 				local code = tostring(ord.code)
+				-- Sinkronkan username penerima kalau admin menggantinya dari website.
+				if (now - (pending.infoAt or -999)) >= 3 then
+					pending.infoAt = now
+					local info = Service.orderInfo(code)
+					if info and info.roblox and tostring(info.roblox) ~= tostring(ord.roblox) then
+						ord.roblox = tostring(info.roblox)
+						pending.startedAt = os.clock()
+						autoSetStatus("Username buyer diganti ke " .. tostring(ord.roblox) .. ", menunggu join...", "warn")
+					end
+				end
 				local buyer = resolvePlayer(ord.roblox)
 				if buyer and buyer == LocalPlayer then
 					Service.fail(code, "buyer adalah akun bot sendiri", true)
