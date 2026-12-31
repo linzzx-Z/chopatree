@@ -81,15 +81,23 @@ function Service.getOrder()
 end
 function Service.track(stats) return storeCall("track", { stats = stats }) end
 function Service.inventory(items) return storeCall("inventory", { items = items }) end
-function Service.done(code)
+function Service.status(code, state, note)
+	return storeCall("status", { code = code, state = state, reason = note or "" })
+end
+function Service.progress(code, items, inv)
+	return storeCall("progress", { code = code, items = items or {}, inv = inv })
+end
+function Service.done(code, items, inv)
 	for _ = 1, 5 do
-		if storeCall("done", { code = code }) then return true end
+		local res = storeCall("done", { code = code, items = items or {}, inv = inv })
+		if res then return res end
 		task.wait(3)
 	end
-	return false
+	return nil
 end
-function Service.fail(code, reason) return storeCall("fail", { code = code, reason = reason }) end
+function Service.fail(code, reason, fatal) return storeCall("fail", { code = code, reason = reason, fatal = fatal == true }) end
 function Service.finish(reason) return storeCall("finish", { reason = reason }) end
+local collectInventoryItems
 
 -- ── Konstanta (sama persis dengan versi verified) ────────────────
 local GUI_NAME = "AutoTradeBuyerGlassGUI"
@@ -2744,6 +2752,70 @@ local function recordBatchMutBreakdown(o, removedKeys)
 	return formatBreakdownFromMap(counts, o.deliveredMutLabels)
 end
 
+local function allocateBucket(o, kind, amount)
+	local left = math.floor(tonumber(amount) or 0)
+	if left <= 0 or not o or not o.buckets then return end
+	for _, b in ipairs(o.buckets) do
+		if left <= 0 then break end
+		if b.kind == kind and b.delivered < b.count then
+			local take = math.min(left, b.count - b.delivered)
+			b.delivered = b.delivered + take
+			left = left - take
+		end
+	end
+end
+
+local function getOrderProgressItems(o)
+	local list, agg = {}, {}
+	if not o or not o.buckets then return list end
+	for _, b in ipairs(o.buckets) do
+		local n = math.floor(tonumber(b.delivered) or 0)
+		if n > 0 then
+			local key = string.lower(tostring(b.name or ""))
+			if key ~= "" then
+				if not agg[key] then
+					agg[key] = { name = b.name, count = 0 }
+					list[#list + 1] = key
+				end
+				agg[key].count = agg[key].count + math.min(n, b.count)
+			end
+		end
+	end
+	local items = {}
+	for _, key in ipairs(list) do
+		items[#items + 1] = agg[key]
+	end
+	return items
+end
+
+local autoProgressBusy = false
+local autoProgressPending = nil
+local function reportAutoProgress(o)
+	if not o or not o.code then return end
+	local items = getOrderProgressItems(o)
+	if #items == 0 then return end
+	-- Snapshot inventory di main thread, kirim progres berurutan lewat worker agar tidak memblokir trade.
+	local inv = collectInventoryItems and collectInventoryItems() or nil
+	local job = { code = tostring(o.code), items = items, inv = inv }
+	if autoProgressBusy then
+		autoProgressPending = job
+		return
+	end
+	autoProgressBusy = true
+	task.spawn(function()
+		local cur = job
+		while cur do
+			if Service and Service.progress then
+				Service.progress(cur.code, cur.items, cur.inv)
+			end
+			cur = autoProgressPending
+			autoProgressPending = nil
+			if cur then task.wait(0.1) end
+		end
+		autoProgressBusy = false
+	end)
+end
+
 local function verifyClosedBatch(b, o, closedStatus)
 	App.verifying = true
 	setStatus(string.format("Batch #%d: verifikasi hasil...", b.num), "active")
@@ -2838,20 +2910,27 @@ local function verifyClosedBatch(b, o, closedStatus)
 			note = string.format("Batch #%d ambigu: completed tapi item %d/%d keluar. Cek manual!", b.num, removedCount + removedPetCount, frTarget + petTarget)
 		else
 			verdict = "ok"
+			local addedFruits, addedPets = 0, 0
 			if b.pts > 0 then o.deliveredTP = o.deliveredTP + b.pts end
 			if b.choc > 0 then o.deliveredChoc = o.deliveredChoc + b.choc end
 			for k in pairs(removedKeys) do
 				if not o.deliveredFruitKeys[k] then
 					o.deliveredFruitKeys[k] = true
 					o.deliveredFruits = o.deliveredFruits + 1
+					addedFruits = addedFruits + 1
 				end
 			end
 			for k in pairs(removedPetKeys) do
 				if not o.deliveredPetKeys[k] then
 					o.deliveredPetKeys[k] = true
 					o.deliveredPets = (o.deliveredPets or 0) + 1
+					addedPets = addedPets + 1
 				end
 			end
+			allocateBucket(o, "tp", b.pts or 0)
+			allocateBucket(o, "choc", b.choc or 0)
+			allocateBucket(o, "fruit", addedFruits)
+			allocateBucket(o, "pet", addedPets)
 			o.batchCounter = o.batchCounter + 1
 			o.retryCount = 0
 			note = string.format("Batch #%d sukses!", b.num)
@@ -2880,20 +2959,27 @@ local function verifyClosedBatch(b, o, closedStatus)
 
 			if anyDrop and confirmedTP and confirmedChoc and confirmedFr and confirmedPets then
 				verdict = "ok"
+				local addedFruits, addedPets = 0, 0
 				if b.pts > 0 then o.deliveredTP = o.deliveredTP + b.pts end
 				if b.choc > 0 then o.deliveredChoc = o.deliveredChoc + b.choc end
 				for k in pairs(removedKeys) do
 					if not o.deliveredFruitKeys[k] then
 						o.deliveredFruitKeys[k] = true
 						o.deliveredFruits = o.deliveredFruits + 1
+						addedFruits = addedFruits + 1
 					end
 				end
 				for k in pairs(removedPetKeys) do
 					if not o.deliveredPetKeys[k] then
 						o.deliveredPetKeys[k] = true
 						o.deliveredPets = (o.deliveredPets or 0) + 1
+						addedPets = addedPets + 1
 					end
 				end
+				allocateBucket(o, "tp", b.pts or 0)
+				allocateBucket(o, "choc", b.choc or 0)
+				allocateBucket(o, "fruit", addedFruits)
+				allocateBucket(o, "pet", addedPets)
 				o.batchCounter = o.batchCounter + 1
 				o.retryCount = 0
 				note = string.format("Batch #%d terverifikasi sukses!", b.num)
@@ -2947,6 +3033,7 @@ local function verifyClosedBatch(b, o, closedStatus)
 	end
 
 	-- verdict == "ok"
+	reportAutoProgress(o)
 	local batchBd = recordBatchMutBreakdown(o, removedKeys)
 	local remTP = math.max(0, o.targetTP - o.deliveredTP)
 	local remChoc = math.max(0, o.targetChoc - o.deliveredChoc)
@@ -3178,6 +3265,8 @@ local function startOrder(autoCfg)
 	end
 
 	local orderState = {
+		code = autoCfg and autoCfg.code or nil,
+		buckets = (autoCfg and autoCfg.buckets) or {},
 		buyerUserId = buyerPlr.UserId,
 		buyerName = buyerPlr.Name,
 		targetTP = targetTP,
@@ -3330,7 +3419,7 @@ local function autoSetStatus(text, kind)
 	end
 end
 
-local function collectInventoryItems()
+collectInventoryItems = function()
 	local counts = {}
 	local order = {}
 	local function add(name, count)
@@ -3406,9 +3495,9 @@ end
 
 local function parseOrderItems(items)
 	if type(items) ~= "table" then
-		return nil, nil, nil, nil, "Format item order tidak valid"
+		return nil, nil, nil, nil, "Format item order tidak valid", nil
 	end
-	local tp, choc, specs, petSpecs = 0, 0, {}, {}
+	local tp, choc, specs, petSpecs, buckets = 0, 0, {}, {}, {}
 	for _, it in ipairs(items) do
 		if type(it) == "table" then
 			local name = trimStr(it.name or it.product or "")
@@ -3420,27 +3509,31 @@ local function parseOrderItems(items)
 				local compactLow = string.gsub(low, "[%s_%-]", "")
 				if TP_PRODUCT_NAMES[low] or TP_PRODUCT_NAMES[compactLow] then
 					tp = tp + count
+					buckets[#buckets + 1] = { name = name, kind = "tp", count = count, delivered = 0 }
 				elseif CHOCO_PRODUCT_NAMES[low] or CHOCO_PRODUCT_NAMES[compactLow] then
 					choc = choc + count
+					buckets[#buckets + 1] = { name = name, kind = "choc", count = count, delivered = 0 }
 				elseif isGiant1000ProductName(matchName) then
 					specs[#specs + 1] = { name = name, count = count, giantOnly = true }
+					buckets[#buckets + 1] = { name = name, kind = "fruit", count = count, delivered = 0 }
 				else
 					local petName = getPetCanonicalName(matchName)
 					if petName then
 						petSpecs[#petSpecs + 1] = { name = petName, count = count }
+						buckets[#buckets + 1] = { name = name, kind = "pet", count = count, delivered = 0 }
 					else
 						specs[#specs + 1] = { name = matchName, count = count }
+						buckets[#buckets + 1] = { name = name, kind = "fruit", count = count, delivered = 0 }
 					end
 				end
 			end
 		end
 	end
 	if tp <= 0 and choc <= 0 and #specs == 0 and #petSpecs == 0 then
-		return nil, nil, nil, nil, "Order tidak berisi item"
+		return nil, nil, nil, nil, "Order tidak berisi item", nil
 	end
-	return tp, choc, specs, petSpecs, nil
+	return tp, choc, specs, petSpecs, nil, buckets
 end
-
 local function splitFruitSpec(raw)
 	local s = trimStr(raw)
 	local sepPos = string.find(s, "|", 1, true)
@@ -3564,7 +3657,7 @@ local function collectPetsForOrder(petSpecs)
 end
 
 local function startAutoOrder(order, buyer)
-	local tp, choc, specs, petSpecs, err = parseOrderItems(order.items)
+	local tp, choc, specs, petSpecs, err, buckets = parseOrderItems(order.items)
 	if err then return nil, err end
 	local curTP = getAttrNum("TimePoints")
 	local curChoc = getAttrNum("Chocolate")
@@ -3594,6 +3687,8 @@ local function startAutoOrder(order, buyer)
 	end
 	local state = startOrder({
 		buyer = buyer,
+		code = order.code,
+		buckets = buckets,
 		tp = tp,
 		choc = choc,
 		fruitQueue = fruitQueue,
@@ -3620,22 +3715,55 @@ local function watchAutoOrder(order, state)
 		end
 		task.wait(2)
 	end
+	if not isAlive() then return end
 	local deliveredEnough = state.deliveredTP >= state.targetTP
 		and state.deliveredChoc >= state.targetChoc
 		and state.deliveredFruits >= state.targetFruits
 		and (state.deliveredPets or 0) >= (state.targetPets or 0)
 	if deliveredEnough then
-		local okDone = Service and Service.done(code)
-		autoSetStatus(okDone and ("Selesai " .. code) or ("Done gagal dilapor " .. code), okDone and "done" or "error")
+		-- Lapor progres + inventory terbaru; server memutuskan selesai penuh atau lanjut akun lain.
+		local items = getOrderProgressItems(state)
+		local inv = collectInventoryItems and collectInventoryItems() or nil
+		local res = Service and Service.done(code, items, inv)
+		if res and res.complete == false then
+			local sisa = tonumber(res.remaining) or 0
+			autoSetStatus(string.format("Bagian %s selesai, sisa %s item menunggu akun lain", code, tostring(sisa)), "done")
+		elseif res then
+			autoSetStatus("Selesai " .. code, "done")
+		else
+			autoSetStatus("Gagal lapor selesai " .. code .. " - akan lanjut otomatis", "warn")
+		end
 	else
-		local reason = App.statusText or "trade gagal"
-		if Service then Service.fail(code, reason) end
-		autoSetStatus("Gagal " .. code .. ": " .. tostring(reason), "error")
+		local reason = tostring(App.statusText or "trade gagal")
+		-- Error ambigu (item mungkin sudah sebagian terkirim) jangan di-retry otomatis agar tidak dobel.
+		local fatal = (App.statusKind == "error") and (string.find(reason, "Cek manual", 1, true) ~= nil)
+		local res = Service and Service.fail(code, reason, fatal)
+		if res and res.retry then
+			autoSetStatus(string.format("Gagal %s: %s - retry otomatis %s/%s", code, reason,
+				tostring(res.attempts or "?"), tostring(res.max or "?")), "warn")
+		elseif res and res.problem then
+			autoSetStatus("Gagal " .. code .. ": " .. reason .. " (perlu admin)", "error")
+		else
+			autoSetStatus("Gagal " .. code .. ": " .. reason, "error")
+		end
 	end
 	if Service then Service.track({ Status = "idle" }) end
 end
 
 local autoWatchActive = false
+local autoStatusState, autoStatusAt, autoStatusCode = "", -999, nil
+local function reportAutoStatus(code, state, note, force)
+	if not Service or not code or tostring(code) == "" then return end
+	local now = os.clock()
+	local c = tostring(code)
+	if not force and c == autoStatusCode and state == autoStatusState and (now - autoStatusAt) < 8 then
+		return
+	end
+	autoStatusCode, autoStatusState, autoStatusAt = c, state, now
+	task.spawn(function()
+		Service.status(c, state, note or "")
+	end)
+end
 
 task.spawn(function()
 	local lastInvAt = -999
@@ -3644,7 +3772,10 @@ task.spawn(function()
 	while isAlive() do
 		local now = os.clock()
 		if not Config.autoOrder then
-			pending = nil
+			if pending then
+				Service.fail(tostring(pending.order.code), "auto order dimatikan di akun ini")
+				pending = nil
+			end
 			autoSetStatus("Auto order mati", "idle")
 		elseif storeConfigError() then
 			pending = nil
@@ -3659,32 +3790,36 @@ task.spawn(function()
 
 			if pending then
 				local ord = pending.order
+				local code = tostring(ord.code)
 				local buyer = resolvePlayer(ord.roblox)
 				if buyer and buyer == LocalPlayer then
-					Service.fail(tostring(ord.code), "buyer adalah akun bot sendiri")
+					Service.fail(code, "buyer adalah akun bot sendiri", true)
 					autoSetStatus("Gagal: buyer akun sendiri", "error")
 					pending = nil
 				elseif buyer and buyer.Parent then
+					reportAutoStatus(code, "trading", "Buyer sudah di server, mulai trade", true)
 					local state, err = startAutoOrder(ord, buyer)
 					pending = nil
 					if state then
 						autoWatchActive = true
-						autoSetStatus("Trading " .. tostring(ord.code) .. " ke " .. buyer.Name, "active")
+						autoSetStatus("Trading " .. code .. " ke " .. buyer.Name, "active")
 						task.spawn(function()
 							watchAutoOrder(ord, state)
 							autoWatchActive = false
 						end)
 					else
-						Service.fail(tostring(ord.code), tostring(err))
-						autoSetStatus("Gagal " .. tostring(ord.code) .. ": " .. tostring(err), "error")
+						Service.fail(code, tostring(err))
+						autoSetStatus("Gagal " .. code .. ": " .. tostring(err), "error")
 					end
 				elseif (now - pending.startedAt) >= AUTO_BUYER_WAIT then
-					Service.fail(tostring(ord.code), "buyer tidak ada di server: " .. tostring(ord.roblox))
+					Service.fail(code, "buyer tidak ada di server: " .. tostring(ord.roblox))
 					autoSetStatus("Buyer " .. tostring(ord.roblox) .. " tidak masuk server", "error")
 					pending = nil
 				else
 					local sisa = math.max(0, math.ceil(AUTO_BUYER_WAIT - (now - pending.startedAt)))
-					autoSetStatus(string.format("Menunggu buyer %s masuk server (%ds)", tostring(ord.roblox), sisa), "warn")
+					local note = string.format("Menunggu buyer %s join (%ds)", tostring(ord.roblox), sisa)
+					reportAutoStatus(code, "waiting_buyer", note)
+					autoSetStatus(note, "warn")
 				end
 			elseif not autoWatchActive and not App.running and not App.inTrade and not App.verifying then
 				if (now - lastPollAt) >= AUTO_POLL_INTERVAL then
@@ -3692,6 +3827,7 @@ task.spawn(function()
 					local order = Service.getOrder()
 					if type(order) == "table" and order.code ~= nil then
 						pending = { order = order, startedAt = os.clock() }
+						reportAutoStatus(order.code, "queued", "Order diambil, menunggu cek buyer", true)
 						autoSetStatus("Order masuk: " .. tostring(order.code), "active")
 					else
 						autoSetStatus("Menunggu order...", "idle")
@@ -4705,6 +4841,38 @@ table.insert(Runtime.connections, pGui.DescendantAdded:Connect(function(desc)
 		task.defer(scanAndHandlePopup)
 	end
 end))
+
+
+-- Anti-idle: cegah Roblox disconnect karena diam ~20 menit (VirtualUser input berkala)
+do
+	local virtualUser = nil
+	local function nudgeAntiIdle()
+		pcall(function()
+			if not virtualUser then
+				virtualUser = game:GetService("VirtualUser")
+			end
+			virtualUser:CaptureController()
+			virtualUser:ClickButton2(Vector2.new(0, 0))
+		end)
+	end
+	local ok, conn = pcall(function()
+		return LocalPlayer.Idled:Connect(function()
+			if not isAlive() then return end
+			nudgeAntiIdle()
+			if TRADE_DEBUG then
+				warn("[BuyerTrade] Anti-idle: Idled terdeteksi, input VirtualUser dikirim.")
+			end
+		end)
+	end)
+	if ok and conn then table.insert(Runtime.connections, conn) end
+	task.spawn(function()
+		while isAlive() do
+			task.wait(60)
+			if not isAlive() then break end
+			nudgeAntiIdle()
+		end
+	end)
+end
 
 createGui()
 fullRefreshUI(false)
