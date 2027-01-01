@@ -21,6 +21,29 @@ local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
 local tradeRemote = ReplicatedStorage:WaitForChild("EggGame"):WaitForChild("Remotes"):WaitForChild("Trade")
 
+-- Urutan join pemain di server untuk prioritas antrian (yang lebih dulu join didahulukan).
+local joinSeq = 0
+local joinRank = {}
+local function rememberJoin(plr)
+	if not plr then return end
+	local ok, uid = pcall(function()
+		return plr.UserId
+	end)
+	if not ok or uid == nil then return end
+	if joinRank[uid] == nil then
+		joinSeq = joinSeq + 1
+		joinRank[uid] = joinSeq
+	end
+end
+for _, plr in ipairs(Players:GetPlayers()) do rememberJoin(plr) end
+Players.PlayerAdded:Connect(rememberJoin)
+Players.PlayerRemoving:Connect(function(plr)
+	local ok, uid = pcall(function()
+		return plr and plr.UserId
+	end)
+	if ok and uid ~= nil then joinRank[uid] = nil end
+end)
+
 -- ═══════════════════════════════════════════════════
 -- CONFIG BOT TOKO — edit 2 baris di bawah ini
 -- Cloud phone: pakai URL https dari cloudflared (JANGAN IP lokal)
@@ -74,15 +97,50 @@ local function storeCall(action, data)
 end
 
 local Service = {}
-function Service.getOrder()
-	local res = storeCall("order")
-	if res and type(res.order) == "table" then return res.order end
-	return nil
+-- Daftar username yang sedang di server, diurutkan dari yang paling duluan join.
+local function serverPlayerNames()
+	local names = {}
+	local ok, list = pcall(function()
+		return Players:GetPlayers()
+	end)
+	if not ok or type(list) ~= "table" then return names end
+	local ranked = {}
+	for i, plr in ipairs(list) do
+		local okName, n = pcall(function()
+			return plr.Name
+		end)
+		if okName and type(n) == "string" and n ~= "" then
+			local rank = i
+			local okUid, uid = pcall(function()
+				return plr.UserId
+			end)
+			if okUid and uid ~= nil and joinRank[uid] ~= nil then
+				rank = joinRank[uid]
+			end
+			ranked[#ranked + 1] = { name = n, rank = rank, order = i }
+		end
+	end
+	table.sort(ranked, function(a, b)
+		if a.rank ~= b.rank then return a.rank < b.rank end
+		return a.order < b.order
+	end)
+	for i, entry in ipairs(ranked) do names[i] = entry.name end
+	return names
+end
+function Service.getOrder(current)
+	local res = storeCall("order", {
+		players = serverPlayerNames(),
+		current = current and tostring(current) or "",
+	})
+	if res == nil then return nil, false end
+	if type(res.order) == "table" then return res.order, true end
+	return nil, true
 end
 function Service.orderInfo(code)
 	local res = storeCall("order_info", { code = code })
-	if res and type(res.order) == "table" then return res.order end
-	return nil
+	if res == nil then return nil, false end
+	if type(res.order) == "table" then return res.order, true end
+	return nil, true
 end
 function Service.track(stats) return storeCall("track", { stats = stats }) end
 function Service.inventory(items) return storeCall("inventory", { items = items }) end
@@ -3826,15 +3884,49 @@ task.spawn(function()
 						Service.fail(code, tostring(err))
 						autoSetStatus("Gagal " .. code .. ": " .. tostring(err), "error")
 					end
-				elseif (now - pending.startedAt) >= AUTO_BUYER_WAIT then
-					Service.fail(code, "buyer tidak ada di server: " .. tostring(ord.roblox))
-					autoSetStatus("Buyer " .. tostring(ord.roblox) .. " tidak masuk server", "error")
-					pending = nil
 				else
-					local sisa = math.max(0, math.ceil(AUTO_BUYER_WAIT - (now - pending.startedAt)))
-					local note = string.format("Menunggu buyer %s join (%ds)", tostring(ord.roblox), sisa)
-					reportAutoStatus(code, "waiting_buyer", note)
-					autoSetStatus(note, "warn")
+					-- Buyer belum ada di server: cek berkala apakah ada order lain yang buyernya sudah join.
+					local switched = false
+					if (now - (pending.rerouteAt or -999)) >= AUTO_POLL_INTERVAL then
+						pending.rerouteAt = now
+						local nextOrd, okCall = Service.getOrder(code)
+						if okCall and nextOrd and tostring(nextOrd.code) ~= code then
+							pending.order = nextOrd
+							pending.startedAt = os.clock()
+							pending.infoAt = -999
+							pending.rerouteAt = -999
+							switched = true
+							autoSetStatus("Pindah ke order " .. tostring(nextOrd.code) .. " (buyer sudah di server)", "active")
+							reportAutoStatus(nextOrd.code, "queued", "Dialihkan, buyer sudah di server", true)
+						elseif okCall and nextOrd then
+							if nextOrd.roblox and tostring(nextOrd.roblox) ~= tostring(ord.roblox) then
+								ord.roblox = tostring(nextOrd.roblox)
+								pending.startedAt = os.clock()
+								autoSetStatus("Username buyer diganti ke " .. tostring(ord.roblox) .. ", menunggu join...", "warn")
+							end
+						elseif okCall then
+							-- Backend bilang order ini sudah tidak dipegang lagi; cek dulu sebelum lepas pending.
+							local info, okInfo = Service.orderInfo(code)
+							if okInfo and not info then
+								pending = nil
+								lastPollAt = -999
+								switched = true
+								autoSetStatus("Order " .. code .. " dilepas, cari order baru...", "idle")
+							end
+						end
+					end
+					if not switched then
+						if (now - pending.startedAt) >= AUTO_BUYER_WAIT then
+							Service.fail(code, "buyer tidak ada di server: " .. tostring(ord.roblox))
+							autoSetStatus("Buyer " .. tostring(ord.roblox) .. " tidak masuk server", "error")
+							pending = nil
+						else
+							local sisa = math.max(0, math.ceil(AUTO_BUYER_WAIT - (now - pending.startedAt)))
+							local note = string.format("Menunggu buyer %s join (%ds)", tostring(ord.roblox), sisa)
+							reportAutoStatus(code, "waiting_buyer", note)
+							autoSetStatus(note, "warn")
+						end
+					end
 				end
 			elseif not autoWatchActive and not App.running and not App.inTrade and not App.verifying then
 				if (now - lastPollAt) >= AUTO_POLL_INTERVAL then
